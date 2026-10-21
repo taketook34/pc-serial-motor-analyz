@@ -1,5 +1,6 @@
 pyserial==3.5
 numpy==2.2.6
+pandas==2.3.3
 pyqtgraph==0.14.0
 PySide6-Essentials==6.11.2
 pytest==9.1.1
