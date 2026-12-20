@@ -19,7 +19,9 @@ from typing import Callable, Iterable, List, Optional
 
 from serial_protocol import (
     ENCODER_ROTATE_TICKS,
-    REPORT_US,
+    LINE_PERIOD_US,
+    PID_PERIOD_US,
+    SAMPLE_FIELDS,
     US_IN_MINUTE,
     Event,
     ParserStats,
@@ -87,14 +89,20 @@ class DemoByteSource:
     dropped (single and in bursts), the current is sometimes nan, unknown
     lines and binary garbage show up, and now and then the "board" restarts.
 
-    Windows end after 100 encoder ticks or 1 s, as in the firmware, so delta,
-    actualRpm and the timestamp step agree with each other like in real lines.
+    As in the firmware, a line goes out every ~50 ms with a fresh current, and
+    on every second line (pid_step=1) the windows of both motors close; the
+    lines in between repeat the motor fields. delta, actualRpm and the
+    timestamps agree with each other like in real lines. The two motors cycle
+    through different setRpm levels, so a mix-up of their columns is easy to
+    see.
     """
 
-    SET_LEVELS = (150, 250, 80, 300, 0, 40, 200)   # values the setRpm column cycles through
+    # Values the setRpm column of each motor cycles through.
+    SET_LEVELS = ((150, 250, 80, 300, 0, 40, 200),
+                  (100, 0, 220, 150, 60, 280, 120))
     LEVEL_PERIOD_S = 8.0
     REBOOT_PERIOD_S = 90.0
-    REPORT_TICKS = 100          # esp-fw/motor.h
+    JITTER_US = 300             # how far a line may be off LINE_PERIOD_US
     SPEED_TAU_S = 0.4           # how smoothly the speed follows setRpm
 
     # Defect rates, per line.
@@ -113,14 +121,14 @@ class DemoByteSource:
 
     def open(self) -> None:
         self._start = self._clock()
-        self._host_s = 0.0          # when the last window ended, seconds since open()
+        self._host_s = 0.0          # when the last line went out, seconds since open()
         self._ts_us = 4_200_000     # the "board" has been running for a while
-        self._count = 0
-        self._speed = 0.0           # rpm, what actualRpm is measured from
+        self._reset_motors()
+        self._tick = 0
         self._drop_burst = 0
         self._next_reboot_s = self.REBOOT_PERIOD_S
         # The connection lands in the middle of a line.
-        self._pending += b"7,150,151,150,212.407\n"
+        self._pending += b"2,100,104,98,262.407\n"
 
     def read(self) -> bytes:
         self._generate_until(self._clock() - self._start)
@@ -145,44 +153,68 @@ class DemoByteSource:
         while True:
             if self._host_s >= self._next_reboot_s:
                 self._reboot()
-            dt_s, delta = self._next_window()
+            dt_us = LINE_PERIOD_US + self._rng.randint(-self.JITTER_US, self.JITTER_US)
+            dt_s = dt_us / 1e6
             if self._host_s + dt_s > now_s:
                 return
             self._host_s += dt_s
-            self._close_window(dt_s, delta)
+            self._next_line(dt_us)
 
-    def _next_window(self):
-        """Length and tick count of the window that starts now."""
-        ticks_per_s = self._speed * ENCODER_ROTATE_TICKS / 60
-        timeout_s = REPORT_US / 1e6
-        if ticks_per_s * timeout_s >= self.REPORT_TICKS:
-            return self.REPORT_TICKS / ticks_per_s, self.REPORT_TICKS
-        return timeout_s, int(ticks_per_s * timeout_s)
-
-    def _close_window(self, dt_s: float, delta: int) -> None:
-        dt_us = max(1, round(dt_s * 1e6))
+    def _next_line(self, dt_us: int) -> None:
         self._ts_us += dt_us
-        self._count += delta
-        # The firmware's formula, with C integer division.
-        actual = delta * US_IN_MINUTE // dt_us // ENCODER_ROTATE_TICKS
+        pid_step = self._tick % (PID_PERIOD_US // LINE_PERIOD_US) == 0
+        self._tick += 1
+        level = int(self._host_s // self.LEVEL_PERIOD_S)
+        fields, current = [], self._rng.gauss(0.0, 1.5)
+        for i, motor in enumerate(self._motors):
+            levels = self.SET_LEVELS[i]
+            current += self._advance_motor(motor, levels[level % len(levels)], dt_us)
+            if pid_step:
+                self._close_motor_window(motor)
+            fields += motor["fields"]
+        self._emit(pid_step, fields, current)
+        self._emit_noise()
 
-        level = int(self._host_s // self.LEVEL_PERIOD_S) % len(self.SET_LEVELS)
-        set_rpm = self.SET_LEVELS[level]
+    def _reset_motors(self) -> None:
+        # Per motor: speed in rpm (what actualRpm is measured from), encoder
+        # ticks as a float (the fraction carries over to the next window), the
+        # count the firmware reports, when the open window started and the
+        # five D line fields of the last closed window.
+        self._motors = [{"speed": 0.0, "ticks": 0.0, "count": 0, "set_rpm": 0,
+                         "window_start_us": self._ts_us, "fields": [0, 0, 0, 0, 0]}
+                        for _ in self.SET_LEVELS]
+
+    def _advance_motor(self, m: dict, set_rpm: int, dt_us: int) -> float:
+        """Moves one motor on by one line period. Returns its current right now."""
+        dt_s = dt_us / 1e6
+        m["set_rpm"] = set_rpm
+        m["ticks"] += m["speed"] * ENCODER_ROTATE_TICKS / 60 * dt_s
         goal = 0.95 * set_rpm
-        self._speed += (goal - self._speed) * (1 - math.exp(-dt_s / self.SPEED_TAU_S))
+        speed = m["speed"] + (goal - m["speed"]) * (1 - math.exp(-dt_s / self.SPEED_TAU_S))
         if set_rpm > 0:
-            self._speed = max(0.0, self._speed + self._rng.gauss(0.0, 1.0))
-            # regRpm column: above setRpm while the speed is still behind.
-            reg_rpm = int(max(0, min(300, set_rpm + 1.5 * (set_rpm - self._speed))))
-            current = 60 + 0.55 * self._speed + 0.4 * max(goal - self._speed, 0.0) + self._rng.gauss(0.0, 3.0)
+            speed = max(0.0, speed + self._rng.gauss(0.0, 0.7))
+            current = 60 + 0.55 * speed + 0.4 * max(goal - speed, 0.0) + self._rng.gauss(0.0, 3.0)
         else:
-            if self._speed < 1.0:
-                self._speed = 0.0
-            reg_rpm = 0
-            current = self._rng.gauss(0.0, 1.5)
+            if speed < 1.0:
+                speed = 0.0
+            current = 0.0
+        m["speed"] = speed
+        return current
 
-        self._emit(self._ts_us, delta, set_rpm, reg_rpm, actual, current)
+    def _close_motor_window(self, m: dict) -> None:
+        """Closes one motor's window, like read(): new five D line fields."""
+        window_us = self._ts_us - m["window_start_us"]
+        m["window_start_us"] = self._ts_us
+        delta = int(m["ticks"]) - m["count"]
+        m["count"] += delta
+        # The firmware's formula, with C integer division.
+        actual = delta * US_IN_MINUTE // window_us // ENCODER_ROTATE_TICKS if window_us > 0 else 0
+        set_rpm = m["set_rpm"]
+        # regRpm column: above setRpm while the speed is still behind.
+        reg_rpm = int(max(0, min(300, set_rpm + 1.5 * (set_rpm - m["speed"])))) if set_rpm > 0 else 0
+        m["fields"] = [m["count"], delta, set_rpm, reg_rpm, actual]
 
+    def _emit_noise(self) -> None:
         # Rare noise between lines: an unknown line type or binary garbage.
         if self._rng.random() < self.NOISE_P:
             if self._rng.random() < 0.5:
@@ -190,8 +222,7 @@ class DemoByteSource:
             else:
                 self._pending += bytes(self._rng.randrange(0x80, 0x100) for _ in range(12)) + b"\n"
 
-    def _emit(self, ts_us: int, delta: int, set_rpm: int, reg_rpm: int,
-              actual: int, current: float) -> None:
+    def _emit(self, pid_step: bool, motor_fields: List[int], current: float) -> None:
         # Lost lines, the way the firmware loses them when its TX buffer is full.
         if self._drop_burst > 0:
             self._drop_burst -= 1
@@ -204,7 +235,7 @@ class DemoByteSource:
             return
 
         cur = "nan" if self._rng.random() < self.NAN_P else f"{current:.3f}"
-        line = f"D,{ts_us},{self._count},{delta},{set_rpm},{reg_rpm},{actual},{cur}\n"
+        line = f"D,{self._ts_us},{int(pid_step)},{','.join(map(str, motor_fields))},{cur}\n"
         self._pending += line.encode("ascii")
 
     def _reboot(self) -> None:
@@ -213,10 +244,10 @@ class DemoByteSource:
         self._pending += bytes(self._rng.randrange(0x80, 0x100) for _ in range(24)) + b"\n"
         self._pending += (b"ESP-ROM:esp32s3-20210327\r\n"
                           b"rst:0xc (RTC_SW_CPU_RST),boot:0x8 (SPI_FAST_FLASH_BOOT)\r\n")
-        self._pending += b"L,ina226_,ok\r\nL,report,start_core0\nL,model,start_core1\n"
+        self._pending += b"L,ina226_,ok\r\nL,model,start_core1\n"
         self._ts_us = 320_000
-        self._count = 0
-        self._speed = 0.0
+        self._reset_motors()
+        self._tick = 0
         self._next_reboot_s += self.REBOOT_PERIOD_S
 
 
@@ -229,8 +260,7 @@ class CsvRecorder:
     are numbered: a board reset or a reconnect starts the next one.
     """
 
-    FIELDS = ("session", "ts_us", "count", "delta", "set_rpm", "reg_rpm",
-              "actual_rpm", "current_ma", "dropped_before")
+    FIELDS = ("session",) + SAMPLE_FIELDS
 
     def __init__(self, path: str, flush_every: int = 2000) -> None:
         self.path = path
@@ -249,9 +279,7 @@ class CsvRecorder:
                 if isinstance(ev, SessionReset):
                     self._session += 1
                 elif isinstance(ev, Sample):
-                    self._writer.writerow((self._session, ev.ts_us, ev.count, ev.delta,
-                                           ev.set_rpm, ev.reg_rpm, ev.actual_rpm,
-                                           ev.current_ma, ev.dropped_before))
+                    self._writer.writerow((self._session, *ev.values()))
                     self.rows += 1
                     self._unflushed += 1
             if self._unflushed >= self._flush_every:

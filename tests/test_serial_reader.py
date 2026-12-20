@@ -1,7 +1,7 @@
 import csv
 import time
 
-from serial_protocol import Sample, SessionReset, TelemetryParser
+from serial_protocol import MotorReading, Sample, SessionReset, TelemetryParser
 from serial_reader import CsvRecorder, DemoByteSource, TelemetryReader
 
 
@@ -45,13 +45,21 @@ class CleanDemo(DemoByteSource):
 
 
 def test_clean_demo_stream_has_no_false_losses():
-    # Every setRpm level, from stopped (timed-out windows) to 300 rpm.
+    # Every setRpm level of both motors, from stopped to 300 rpm.
     events, stats = run_demo(CleanDemo, 120)
-    assert stats.samples > 800
+    assert stats.samples > 1100
     assert stats.dropped == 0
     assert stats.bad_lines == 0
     assert stats.unknown_lines == 0
     assert stats.resets == 0
+
+
+def test_demo_motors_follow_their_own_targets():
+    events, _ = run_demo(CleanDemo, 120)
+    got = [e for e in events if isinstance(e, Sample)]
+    assert {s.m1.set_rpm for s in got} == set(CleanDemo.SET_LEVELS[0])
+    assert {s.m2.set_rpm for s in got} == set(CleanDemo.SET_LEVELS[1])
+    assert any(s.m1.set_rpm != s.m2.set_rpm for s in got)
 
 
 def test_reader_thread_collects_and_stops():
@@ -100,7 +108,8 @@ def test_reader_counts_events_the_consumer_did_not_take():
 def test_csv_recorder_numbers_sessions(tmp_path):
     path = tmp_path / "log.csv"
     rec = CsvRecorder(str(path))
-    s = Sample(1000, 100, 100, 150, 160, 148, float("nan"))
+    s = Sample(1000, True, MotorReading(100, 100, 150, 160, 148),
+               MotorReading(70, 70, 100, 110, 99), float("nan"))
     rec.write([s, SessionReset("boot"), s])
     rec.new_session()
     rec.write([s])
@@ -109,5 +118,8 @@ def test_csv_recorder_numbers_sessions(tmp_path):
     rows = list(csv.DictReader(path.open()))
     assert [r["session"] for r in rows] == ["0", "1", "2"]
     assert rows[0]["current_ma"] == "nan"
-    assert rows[0]["reg_rpm"] == "160"
+    assert rows[0]["pid_step"] == "1"
+    assert rows[0]["m1_reg_rpm"] == "160"
+    assert rows[0]["m2_reg_rpm"] == "110"
+    assert rows[0]["m2_count"] == "70"
     assert rec.rows == 3

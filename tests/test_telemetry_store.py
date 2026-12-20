@@ -3,22 +3,23 @@ import math
 import pandas as pd
 import pytest
 
-from serial_protocol import Sample
+from serial_protocol import MotorReading, Sample
 from telemetry_store import SAVED_FIELDS, TelemetryStore
 
 
 def sample(i, current=None):
     """A sample whose fields all derive from i, so every cell is recognizable."""
-    return Sample(ts_us=1000 * i, count=100 * i, delta=100, set_rpm=150,
-                  reg_rpm=i, actual_rpm=2 * i,
+    return Sample(ts_us=1000 * i, pid_step=i % 2 == 0,
+                  m1=MotorReading(count=100 * i, delta=100, set_rpm=150, reg_rpm=i, actual_rpm=2 * i),
+                  m2=MotorReading(count=50 * i, delta=50, set_rpm=100, reg_rpm=3 * i, actual_rpm=4 * i),
                   current_ma=float(10 * i) if current is None else current)
 
 
 def test_starts_filled_with_nan():
     store = TelemetryStore(3, 4)
-    assert store.cells.shape == (12, 9)
+    assert store.cells.shape == (12, 15)
     assert store.cells.isna().all().all()
-    assert store.averages.shape == (4, 4)
+    assert store.averages.shape == (4, 6)
     assert store.averages.isna().all().all()
     assert store.history().empty
 
@@ -46,8 +47,10 @@ def test_full_column_gives_its_average():
     avg = store.averages.loc[0]
     assert avg["seq"] == 1
     assert avg["current_ma"] == pytest.approx((0 + 40 + 80) / 3)
-    assert avg["actual_rpm"] == pytest.approx((0 + 8 + 16) / 3)
-    assert avg["reg_rpm"] == pytest.approx((0 + 4 + 8) / 3)
+    assert avg["m1_actual_rpm"] == pytest.approx((0 + 8 + 16) / 3)
+    assert avg["m1_reg_rpm"] == pytest.approx((0 + 4 + 8) / 3)
+    assert avg["m2_actual_rpm"] == pytest.approx((0 + 16 + 32) / 3)
+    assert avg["m2_reg_rpm"] == pytest.approx((0 + 12 + 24) / 3)
     assert store.averages.loc[1].isna().all()
 
 
@@ -127,8 +130,12 @@ def test_full_array_saves_its_averages_to_csv(tmp_path):
     assert saved["col"].tolist() == [0, 1]
     assert saved["seq"].tolist() == [1, 2]
     assert saved["current_ma"].tolist() == pytest.approx([10.0, 20.0])
-    assert saved["actual_rpm"].tolist() == pytest.approx([2.0, 4.0])
-    assert saved["reg_rpm"].tolist() == pytest.approx([1.0, 2.0])
+    assert saved["m1_actual_rpm"].tolist() == pytest.approx([2.0, 4.0])
+    assert saved["m1_reg_rpm"].tolist() == pytest.approx([1.0, 2.0])
+    assert saved["m2_actual_rpm"].tolist() == pytest.approx([4.0, 8.0])
+    assert saved["m2_reg_rpm"].tolist() == pytest.approx([3.0, 6.0])
+    # The old name, kept for motor-data-analyz/power-data-regression.py.
+    assert saved["actual_rpm"].tolist() == saved["m1_actual_rpm"].tolist()
 
 
 def test_every_pass_goes_to_its_own_csv(tmp_path):

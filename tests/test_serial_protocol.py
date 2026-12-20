@@ -3,35 +3,44 @@ import random
 
 from serial_protocol import (
     ENCODER_ROTATE_TICKS,
+    LINE_PERIOD_US,
+    PID_PERIOD_US,
     US_IN_MINUTE,
     WRAP_32,
     LogEvent,
+    MotorReading,
     Sample,
     SessionReset,
     TelemetryParser,
 )
 
 # Whatever arrives first is thrown away as a cut line.
-PRIME = b"5,150,151,150,212.407\n"
+PRIME = b"2,150,155,147,301.250\n"
 
 
-def d(ts, count, delta, set_rpm=150, reg=150, act=150, cur="200.000"):
-    return f"D,{ts},{count},{delta},{set_rpm},{reg},{act},{cur}\n".encode()
+def d(ts, count, delta, set_rpm=150, reg=150, act=150, cur="200.000", m2=None, pid=1):
+    """A D line. Motor 2 gets the same values as motor 1 unless m2 gives its five."""
+    m1 = (count, delta, set_rpm, reg, act)
+    fields = (ts, pid, *m1, *(m2 or m1), cur)
+    return ("D," + ",".join(map(str, fields)) + "\n").encode()
 
 
-def window_us(rpm):
-    return round(100 * US_IN_MINUTE / (ENCODER_ROTATE_TICKS * rpm))
+def ticks_per_window(rpm):
+    return round(rpm * ENCODER_ROTATE_TICKS / 60 * PID_PERIOD_US / 1e6)
 
 
 def windows(n, rpm=150, ts=1_000_000, count=0, set_rpm=150):
-    """n consecutive 100-tick windows at a constant speed, computed like the firmware does."""
-    dt = window_us(rpm)
-    act = 100 * US_IN_MINUTE // dt // ENCODER_ROTATE_TICKS
+    """n consecutive 100 ms windows at a constant speed, computed like the firmware
+    does: each is a pid_step=1 line followed 50 ms later by its pid_step=0 repeat."""
+    dt = PID_PERIOD_US
+    delta = ticks_per_window(rpm)
+    act = delta * US_IN_MINUTE // dt // ENCODER_ROTATE_TICKS
     lines = []
     for _ in range(n):
         ts += dt
-        count += 100
-        lines.append(d(ts, count, 100, set_rpm, set_rpm, act))
+        count += delta
+        lines.append(d(ts, count, delta, set_rpm, set_rpm, act, pid=1))
+        lines.append(d(ts + LINE_PERIOD_US, count, delta, set_rpm, set_rpm, act, pid=0))
     return lines
 
 
@@ -66,7 +75,7 @@ def test_byte_by_byte_gives_the_same_result_as_one_chunk():
 
     assert split_events == whole_events
     assert split.stats == whole.stats
-    assert len(samples(split_events)) == 8
+    assert len(samples(split_events)) == 16
 
 
 def test_crlf_line_endings_are_accepted():
@@ -119,22 +128,39 @@ def test_unknown_line_type_is_counted_not_an_error():
 
 def test_broken_lines_are_bad_lines():
     lines = [
-        b"D,1000,100,100\n",                            # too few fields
-        b"D,10a0,100,100,150,150,150,200.000\n",        # broken integer
-        b"D,1_000,100,100,150,150,150,200.000\n",       # int() would accept this
-        b"D,1000,100,100,150,150,150,20.0.1\n",         # broken float
-        b"D,1000,100,100,150,150,150,\n",               # empty value
-        b"D,-5,100,100,150,150,150,200.000\n",          # negative timestamp
-        b"L,report\n",                                  # log line too short
+        b"D,1000,1,100,100\n",                                        # too few fields
+        b"D,10a0,1,100,100,150,150,150,90,90,150,150,150,200.000\n",  # broken integer
+        b"D,1_000,1,100,100,150,150,150,90,90,150,150,150,200.000\n", # int() would accept this
+        b"D,1000,1,100,100,150,150,150,90,9.0,150,150,150,200.000\n", # broken motor 2 integer
+        b"D,1000,1,100,100,150,150,150,90,90,150,150,150,20.0.1\n",   # broken float
+        b"D,1000,1,100,100,150,150,150,90,90,150,150,150,\n",         # empty value
+        b"D,-5,1,100,100,150,150,150,90,90,150,150,150,200.000\n",    # negative timestamp
+        b"D,1000,2,100,100,150,150,150,90,90,150,150,150,200.000\n",  # pid_step not 0/1
+        b"D,1000,-1,100,100,150,150,150,90,90,150,150,150,200.000\n", # pid_step not 0/1
+        b"L,model\n",                                                 # log line too short
     ]
     events, p = parse(PRIME + b"".join(lines))
     assert events == []
     assert p.stats.bad_lines == len(lines)
 
 
-def test_extra_trailing_fields_are_allowed():
-    events, p = parse(PRIME + b"D,1000,100,100,150,150,150,200.000,42,future\n")
-    assert samples(events) == [Sample(1000, 100, 100, 150, 150, 150, 200.0)]
+def test_lines_of_another_length_are_bad_lines():
+    # Older formats would put values into the wrong fields if read by position:
+    # the one-motor line, and the two-motor line without pid_step.
+    events, p = parse(PRIME
+                      + b"D,1000,100,100,150,150,150,200.000\n"                           # 8 fields
+                      + b"D,1000,100,100,150,150,150,90,90,150,150,150,200.000\n"         # 13 fields
+                      + b"D,1000,1,100,100,150,150,150,90,90,150,150,150,200.000,42\n")   # 15 fields
+    assert events == []
+    assert p.stats.bad_lines == 3
+
+
+def test_motor_fields_are_not_mixed_up():
+    events, p = parse(PRIME + b"D,5234567,0,7305,73,150,152,149,7290,72,120,155,147,301.250\n")
+    assert samples(events) == [Sample(5234567, False,
+                                      MotorReading(7305, 73, 150, 152, 149),
+                                      MotorReading(7290, 72, 120, 155, 147),
+                                      301.25)]
     assert p.stats.bad_lines == 0
 
 
@@ -149,50 +175,99 @@ def test_random_bytes_never_raise():
 
 # --- Lost lines ------------------------------------------------------------
 
+def test_lines_alternate_pid_step():
+    events, p = parse(PRIME + b"".join(windows(3)))
+    got = samples(events)
+    assert [s.pid_step for s in got] == [True, False] * 3
+    # A repeat line carries the same motor fields as the line before it.
+    assert got[1].m1 == got[0].m1 and got[1].m2 == got[0].m2
+    assert p.stats.dropped == 0
+
+
 def test_timestamp_gap_counts_lost_lines():
     w = windows(10)
-    events, p = parse(PRIME + b"".join(w[:4] + w[6:]))
+    events, p = parse(PRIME + b"".join(w[:8] + w[12:]))
     got = samples(events)
-    assert [s.dropped_before for s in got] == [0, 0, 0, 0, 2, 0, 0, 0]
-    assert p.stats.dropped == 2
+    assert [s.dropped_before for s in got] == [0] * 8 + [4] + [0] * 7
+    assert p.stats.dropped == 4
 
 
-def test_changing_window_length_is_not_a_loss():
-    # Speeding up from a crawl (timed-out windows) to full speed and back.
-    lines, ts, count = [], 1_000_000, 0
+def test_one_lost_repeat_line_is_seen():
+    # Fresh, (repeat lost), fresh: the counts add up, the step and the order do not.
+    w = windows(3)
+    events, p = parse(PRIME + w[0] + w[1] + w[2] + w[4] + w[5])
+    assert [s.dropped_before for s in samples(events)] == [0, 0, 0, 1, 0]
+
+
+def test_one_lost_fresh_line_is_seen_by_count_alone():
+    # Repeat, (fresh lost), repeat, with the time step faked to one line: the
+    # second repeat's count is the lost window's, not the previous line's.
+    events, p = parse(PRIME
+                      + d(1_000_000, 1000, 73, pid=0)
+                      + d(1_050_000, 1073, 73, pid=0))
+    assert [s.dropped_before for s in samples(events)] == [0, 1]
+
+
+def test_changing_speed_and_timer_jitter_are_not_a_loss():
+    # Speeding up from a stop to full speed and back, lines a bit off 50 ms.
+    rng = random.Random(3)
+    lines, ts, count, delta, act = [], 1_000_000, 0, 0, 0
     for rpm in [0, 5, 12, 19] + list(range(25, 301, 5)) + list(range(300, 20, -7)) + [15, 3, 0]:
-        ticks_per_s = rpm * ENCODER_ROTATE_TICKS / 60
-        if ticks_per_s >= 100:
-            dt, delta = window_us(rpm), 100
-        else:
-            dt, delta = 1_000_000, int(ticks_per_s)
-        ts += dt
+        dt_repeat = LINE_PERIOD_US + rng.randint(-500, 500)
+        dt_fresh = LINE_PERIOD_US + rng.randint(-500, 500)
+        ts += dt_repeat
+        lines.append(d(ts, count, delta, act=act, pid=0))   # the previous window again
+        ts += dt_fresh
+        delta = ticks_per_window(rpm)
         count += delta
-        act = delta * US_IN_MINUTE // dt // ENCODER_ROTATE_TICKS
-        lines.append(d(ts, count, delta, act=act))
+        act = delta * US_IN_MINUTE // (dt_repeat + dt_fresh) // ENCODER_ROTATE_TICKS
+        lines.append(d(ts, count, delta, act=act, pid=1))
     events, p = parse(PRIME + b"".join(lines))
     assert len(samples(events)) == len(lines)
     assert p.stats.dropped == 0
 
 
-def test_count_jump_reveals_loss_the_time_step_hides():
-    # A short window got lost right before a timed-out one: the time step
-    # (68 ms + 1 s) still looks like one window, the count does not add up.
-    fast = window_us(300)
+def test_gap_with_both_motors_stopped_counts_lost_lines():
+    # delta = 0 and count standing still: only the time step shows the loss.
     events, p = parse(PRIME
-                      + d(1_000_000, 1000, 100, act=300)
-                      # lost: d(1_000_000 + fast, 1100, 100, act=300)
-                      + d(1_000_000 + fast + 1_000_000, 1110, 10, act=2))
+                      + d(1_000_000, 500, 0, set_rpm=0, reg=0, act=0, pid=1)
+                      + d(1_150_000, 500, 0, set_rpm=0, reg=0, act=0, pid=0))
+    assert [s.dropped_before for s in samples(events)] == [0, 2]
+
+
+def test_count_jump_of_one_motor_reveals_loss():
+    # The time step and the order look right, but motor 2's count moved in a
+    # line that should only repeat the window.
+    events, p = parse(PRIME
+                      + d(1_000_000, 1000, 73, m2=(2000, 50, 100, 100, 102), pid=1)
+                      + d(1_050_000, 1000, 73, m2=(2100, 50, 100, 100, 102), pid=0))
     assert [s.dropped_before for s in samples(events)] == [0, 1]
 
 
 def test_new_target_is_not_a_loss():
-    # MotorController::set() moves the window baseline: count and time jump.
+    # MotorController::set() moves the window baseline of that motor: its
+    # count jumps by more than delta.
     events, p = parse(PRIME
-                      + d(1_000_000, 1000, 100, set_rpm=150, act=150)
-                      + d(1_900_000, 1250, 100, set_rpm=250, act=240))
+                      + d(1_000_000, 1000, 73, set_rpm=150, act=150, pid=0)
+                      + d(1_050_000, 1250, 60, set_rpm=250, act=123, pid=1))
     assert [s.dropped_before for s in samples(events)] == [0, 0]
     assert p.stats.dropped == 0
+
+
+def test_new_target_of_one_motor_keeps_the_other_and_time_checked():
+    m2_first = (2000, 50, 100, 100, 102)
+    # Motor 1 got a new target, motor 2's count does not add up.
+    events, _ = parse(PRIME
+                      + d(1_000_000, 1000, 73, m2=m2_first, pid=0)
+                      + d(1_050_000, 1250, 60, set_rpm=250, act=123,
+                          m2=(2100, 50, 100, 100, 102), pid=1))
+    assert [s.dropped_before for s in samples(events)] == [0, 1]
+    # Motor 1 got a new target, the time step is three lines.
+    events, _ = parse(PRIME
+                      + d(1_000_000, 1000, 73, m2=m2_first, pid=0)
+                      + d(1_150_000, 1250, 60, set_rpm=250, act=123,
+                          m2=(2050, 50, 100, 100, 102), pid=1))
+    assert [s.dropped_before for s in samples(events)] == [0, 2]
 
 
 # --- Resets and rollover ---------------------------------------------------
@@ -201,14 +276,14 @@ def test_timestamp_going_back_starts_a_new_session():
     events, p = parse(PRIME + b"".join(windows(3, ts=50_000_000, count=9000))
                       + b"".join(windows(2, ts=300_000, count=0)))
     kinds = [type(e).__name__ for e in events]
-    assert kinds == ["Sample"] * 3 + ["SessionReset", "Sample", "Sample"]
-    after = samples(events)[3:]
+    assert kinds == ["Sample"] * 6 + ["SessionReset"] + ["Sample"] * 4
+    after = samples(events)[6:]
     assert all(s.dropped_before == 0 for s in after)
     assert p.stats.resets == 1
 
 
 def test_boot_log_lines_reset_once():
-    boot = b"L,ina226_,ok\r\nL,report,start_core0\nL,model,start_core1\n"
+    boot = b"L,ina226_,ok\r\nL,model,start_core1\n"
     events, p = parse(PRIME + b"".join(windows(3, ts=50_000_000)) + boot
                       + b"".join(windows(2, ts=300_000)))
     resets = [e for e in events if isinstance(e, SessionReset)]
@@ -216,21 +291,21 @@ def test_boot_log_lines_reset_once():
     assert p.stats.resets == 1
     # The reset comes before the boot line that revealed it.
     i = events.index(resets[0])
-    assert events[i + 1] == LogEvent("report", "start_core0")
+    assert events[i + 1] == LogEvent("model", "start_core1")
 
 
 def test_boot_log_line_before_any_sample_is_not_a_reset():
-    events, p = parse(PRIME + b"L,report,start_core0\n" + b"".join(windows(2)))
+    events, p = parse(PRIME + b"L,model,start_core1\n" + b"".join(windows(2)))
     assert p.stats.resets == 0
 
 
 def test_32bit_timestamp_rollover_is_unwrapped():
-    step = window_us(300)
+    step = LINE_PERIOD_US
     before = WRAP_32 - step // 2
     after = before + step - WRAP_32
-    events, p = parse(PRIME + d(before - step, 1000, 100, act=300)
-                      + d(before, 1100, 100, act=300)
-                      + d(after, 1200, 100, act=300))
+    events, p = parse(PRIME + d(before - step, 1000, 146, act=300, pid=1)
+                      + d(before, 1000, 146, act=300, pid=0)
+                      + d(after, 1146, 146, act=300, pid=1))
     got = samples(events)
     assert not any(isinstance(e, SessionReset) for e in events)
     assert p.stats.wraps == 1
@@ -255,7 +330,7 @@ def test_big_step_back_near_2_32_is_a_reset_not_a_wrap():
 # --- Non-finite values -----------------------------------------------------
 
 def test_nan_and_inf_current_become_nan():
-    lines = [d(1_000_000 + i * 136_986, 100 * (i + 1), 100, cur=c)
+    lines = [d(1_000_000 + i * LINE_PERIOD_US, 100 * (i + 1), 100, cur=c)
              for i, c in enumerate(["nan", "-nan", "inf", "12.500"])]
     events, p = parse(PRIME + b"".join(lines))
     got = samples(events)

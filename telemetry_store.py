@@ -32,23 +32,24 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from serial_protocol import Sample
+from serial_protocol import SAMPLE_FIELDS, Sample
 
 # A cell: the D line fields, plus the session it came from (ts_us and count
 # restart with every session, so without it cells of two sessions look alike).
-CELL_FIELDS = ("session", "ts_us", "count", "delta", "set_rpm", "reg_rpm",
-               "actual_rpm", "current_ma", "dropped_before")
+CELL_FIELDS = ("session",) + SAMPLE_FIELDS
 
 # The cell fields that get averaged.
-AVERAGED_FIELDS = ("current_ma", "actual_rpm", "reg_rpm")
+AVERAGED_FIELDS = ("current_ma", "m1_actual_rpm", "m1_reg_rpm", "m2_actual_rpm", "m2_reg_rpm")
 
 # An average: its number in order of appearance (1, 2, ... across wraps) and
 # the means of one column. A nan current is skipped, not averaged in.
 AVERAGE_FIELDS = ("seq",) + AVERAGED_FIELDS
 
 # A line of the CSV file: the pass the averages came from (1, 2, ...), the
-# column they belong to, and the average itself.
-SAVED_FIELDS = ("pass", "col") + AVERAGE_FIELDS
+# column they belong to, and the average itself. actual_rpm is a copy of
+# m1_actual_rpm under its name from the one-motor days:
+# motor-data-analyz/power-data-regression.py reads it.
+SAVED_FIELDS = ("pass", "col") + AVERAGE_FIELDS + ("actual_rpm",)
 
 
 class TelemetryStore:
@@ -73,9 +74,7 @@ class TelemetryStore:
 
     def add(self, s: Sample, session: int) -> bool:
         """Stores a sample. True if it gave a new average of its column."""
-        self.cells.iloc[self.row * self.cols + self.col] = (
-            session, s.ts_us, s.count, s.delta, s.set_rpm, s.reg_rpm,
-            s.actual_rpm, s.current_ma, s.dropped_before)
+        self.cells.iloc[self.row * self.cols + self.col] = (session, *s.values())
         self.stored += 1
 
         # On every pass a column is full once its last row is taken.
@@ -109,6 +108,7 @@ class TelemetryStore:
             return
         out = self.averages.astype({"seq": "int64"}).reset_index()
         out.insert(0, "pass", self.wraps)
+        out["actual_rpm"] = out["m1_actual_rpm"]
         os.makedirs(self.csv_dir, exist_ok=True)
         path = os.path.join(self.csv_dir, f"pass_{self.wraps:04d}.csv")
         out[list(SAVED_FIELDS)].to_csv(path, index=False)

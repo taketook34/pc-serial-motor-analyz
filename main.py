@@ -38,8 +38,9 @@ REFRESH_MS = 33
 
 # Size of the sample store (telemetry_store.py): STORE_ROWS rows of STORE_COLS
 # samples each. Every row, once full, gives one point on the average current
-# plot. 1000 x 100 holds ~1.9 h at 300 rpm (~15 lines/s) and ~28 h with the
-# motor stopped (1 line/s); after that writing starts over from cell [0, 0].
+# plot. Lines come ~20 times a second at any speed (pid_step=0 lines included),
+# so 10 x 10 fills in ~5 s and 1000 x 100 in ~1.4 h; after that writing starts
+# over from cell [0, 0].
 STORE_ROWS = 10
 STORE_COLS = 10
 
@@ -61,10 +62,13 @@ COLOR_ACTUAL = "#199e70"
 class SessionData:
     """Columns of one session. A NaN row marks lost lines: the curve breaks there."""
 
-    T, CURRENT, SET, REG, ACTUAL = range(5)
+    T, CURRENT, M1_SET, M1_REG, M1_ACTUAL, M2_SET, M2_REG, M2_ACTUAL, PID = range(9)
+    COLS = 9
+    # set, reg, actual columns of motor 1 and motor 2.
+    MOTORS = ((M1_SET, M1_REG, M1_ACTUAL), (M2_SET, M2_REG, M2_ACTUAL))
 
     def __init__(self) -> None:
-        self._rows = np.empty((5, 4096))
+        self._rows = np.empty((self.COLS, 4096))
         self.n = 0
         self.t0_us: Optional[int] = None
 
@@ -73,8 +77,11 @@ class SessionData:
             self.t0_us = s.ts_us
         t = (s.ts_us - self.t0_us) / 1e6
         if s.dropped_before and self.n:
-            self._append((t, math.nan, math.nan, math.nan, math.nan))
-        self._append((t, s.current_ma, s.set_rpm, s.reg_rpm, s.actual_rpm))
+            self._append((t,) + (math.nan,) * (self.COLS - 1))
+        self._append((t, s.current_ma,
+                      s.m1.set_rpm, s.m1.reg_rpm, s.m1.actual_rpm,
+                      s.m2.set_rpm, s.m2.reg_rpm, s.m2.actual_rpm,
+                      float(s.pid_step)))
 
     def col(self, i: int) -> np.ndarray:
         return self._rows[i, :self.n]
@@ -86,7 +93,7 @@ class SessionData:
         times = self.col(self.T)
         i = int(np.searchsorted(times, t))
         candidates = [j for j in (i - 1, i, i + 1)
-                      if 0 <= j < self.n and not math.isnan(self._rows[self.SET, j])]
+                      if 0 <= j < self.n and not math.isnan(self._rows[self.M1_SET, j])]
         if not candidates:
             return None
         return min(candidates, key=lambda j: abs(times[j] - t))
@@ -146,6 +153,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._conn_label = QtWidgets.QLabel()
         self._store_label = QtWidgets.QLabel()     # stays empty until the store fills up
+        # The text has a long file path: without this the window grows to fit it.
+        self._store_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                                        QtWidgets.QSizePolicy.Policy.Preferred)
         self._follow = QtWidgets.QCheckBox("Следить за новыми данными")
         self._follow.setChecked(True)
         self._follow.toggled.connect(self._on_follow_toggled)
@@ -160,8 +170,7 @@ class MainWindow(QtWidgets.QMainWindow):
         controls = QtWidgets.QHBoxLayout()
         controls.addWidget(self._conn_label)
         controls.addSpacing(16)
-        controls.addWidget(self._store_label)
-        controls.addStretch(1)
+        controls.addWidget(self._store_label, 1)     # takes the free space
         controls.addWidget(self._follow)
         controls.addWidget(QtWidgets.QLabel("Окно:"))
         controls.addWidget(self._window)
@@ -171,13 +180,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self._graphics.installEventFilter(self)
 
         self._p_current = self._graphics.addPlot(row=0, col=0)
-        self._p_rpm = self._graphics.addPlot(row=1, col=0)
-        self._p_rpm.setXLink(self._p_current)
+        # One plot per motor: setRpm, regRpm and actualRpm of that motor.
+        self._p_motors = [self._graphics.addPlot(row=1 + i, col=0) for i in range(2)]
         self._p_current.setLabel("left", "мА")
-        self._p_rpm.setLabel("left", "об/мин")
-        self._p_rpm.setLabel("bottom", "время сессии, с")
+        for plot in self._p_motors:
+            plot.setXLink(self._p_current)
+            plot.setLabel("left", "об/мин")
+        self._p_motors[-1].setLabel("bottom", "время сессии, с")
+        # The plots on session time, linked by x.
+        self._time_plots = (self._p_current, *self._p_motors)
 
-        for plot in (self._p_current, self._p_rpm):
+        for plot in self._time_plots:
             plot.showGrid(x=True, y=True, alpha=0.2)
             plot.setClipToView(True)
             plot.setAutoVisible(y=True)
@@ -189,13 +202,15 @@ class MainWindow(QtWidgets.QMainWindow):
             return pg.mkPen(color, width=2, style=style)
 
         self._c_current = self._p_current.plot(pen=pen(COLOR_CURRENT), connect="finite")
-        self._c_set = self._p_rpm.plot(pen=pen(COLOR_SET, dashed=True), connect="finite")
-        self._c_reg = self._p_rpm.plot(pen=pen(COLOR_REG), connect="finite")
-        self._c_actual = self._p_rpm.plot(pen=pen(COLOR_ACTUAL), connect="finite")
+        # Per motor: the set, reg and actual curves.
+        self._c_motors = [(plot.plot(pen=pen(COLOR_SET, dashed=True), connect="finite"),
+                           plot.plot(pen=pen(COLOR_REG), connect="finite"),
+                           plot.plot(pen=pen(COLOR_ACTUAL), connect="finite"))
+                          for plot in self._p_motors]
 
         # Averages of the store rows. Its own x axis: a row can span sessions,
         # so session time does not apply to it.
-        self._p_avg = self._graphics.addPlot(row=2, col=0)
+        self._p_avg = self._graphics.addPlot(row=3, col=0)
         self._p_avg.setLabel("left", "мА")
         self._p_avg.setLabel("bottom", f"номер усреднения (одна строка массива = {STORE_COLS} сэмплов)")
         self._p_avg.showGrid(x=True, y=True, alpha=0.2)
@@ -206,7 +221,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         cursor_pen = pg.mkPen(MUTED, width=1)
         self._cursors = []
-        for plot in (self._p_current, self._p_rpm):
+        for plot in self._time_plots:
             line = pg.InfiniteLine(angle=90, movable=False, pen=cursor_pen)
             line.setVisible(False)
             plot.addItem(line, ignoreBounds=True)
@@ -288,9 +303,13 @@ class MainWindow(QtWidgets.QMainWindow):
         d = self._data
         t = d.col(d.T)
         self._c_current.setData(t, d.col(d.CURRENT))
-        self._c_set.setData(t, d.col(d.SET))
-        self._c_reg.setData(t, d.col(d.REG))
-        self._c_actual.setData(t, d.col(d.ACTUAL))
+        # The rpm only from pid_step=1 lines: in the others it is a repeat, and
+        # drawing it would make a flat step out of every window. The break rows
+        # are NaN in PID too (NaN != 0), so they stay and break the curves.
+        fresh = d.col(d.PID) != 0
+        for curves, cols in zip(self._c_motors, d.MOTORS):
+            for curve, c in zip(curves, cols):
+                curve.setData(t[fresh], d.col(c)[fresh])
 
     def _redraw_avg(self) -> None:
         h = self._store.history()
@@ -306,6 +325,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"запись идёт с ячейки [0, 0] поверх старых данных")
         print(f"{time.strftime('%H:%M:%S')} {text}", file=sys.stderr)
         self._store_label.setText(f'<span style="color:{WARNING}">⚠</span> {text}')
+        self._store_label.setToolTip(text)     # the label may be cut off
 
     def _follow_latest(self) -> None:
         if self._data.n == 0:
@@ -317,7 +337,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_follow_toggled(self, on: bool) -> None:
         if on:
-            for plot in (self._p_current, self._p_rpm):
+            for plot in self._time_plots:
                 plot.enableAutoRange(axis="y")
 
     def _on_manual_range(self, *_args) -> None:
@@ -328,7 +348,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # --- Cursor and values ---------------------------------------------------
 
     def _on_mouse_moved(self, pos) -> None:
-        for plot in (self._p_current, self._p_rpm):
+        for plot in self._time_plots:
             if plot.sceneBoundingRect().contains(pos):
                 self._hover_t = plot.getViewBox().mapSceneToView(pos).x()
                 break
@@ -352,7 +372,7 @@ class MainWindow(QtWidgets.QMainWindow):
         d = self._data
         # A break row always comes before a sample, so the last row is a sample.
         i = d.nearest(hover_t) if hover_t is not None else (d.n - 1 if d.n else None)
-        row = d.row(i) if i is not None else np.full(5, math.nan)
+        row = d.row(i) if i is not None else np.full(d.COLS, math.nan)
 
         for line in self._cursors:
             line.setVisible(hover_t is not None and i is not None)
@@ -365,11 +385,13 @@ class MainWindow(QtWidgets.QMainWindow):
             f"Ток {_value(row[d.CURRENT], '{:.3f}')} мА"
             f'&nbsp;&nbsp;&nbsp;<span style="color:{MUTED}">{where}: t = {t_text}</span>',
             color=INK_2)
-        self._p_rpm.setTitle(
-            f"{_swatch(COLOR_SET, dashed=True)} заданная {_value(row[d.SET])}&nbsp;&nbsp;&nbsp;"
-            f"{_swatch(COLOR_REG)} регулированная {_value(row[d.REG])}&nbsp;&nbsp;&nbsp;"
-            f"{_swatch(COLOR_ACTUAL)} фактическая {_value(row[d.ACTUAL])} об/мин",
-            color=INK_2)
+        for n, (plot, (c_set, c_reg, c_actual)) in enumerate(zip(self._p_motors, d.MOTORS), 1):
+            plot.setTitle(
+                f"Мотор {n}:&nbsp;&nbsp;&nbsp;"
+                f"{_swatch(COLOR_SET, dashed=True)} заданная {_value(row[c_set])}&nbsp;&nbsp;&nbsp;"
+                f"{_swatch(COLOR_REG)} регулированная {_value(row[c_reg])}&nbsp;&nbsp;&nbsp;"
+                f"{_swatch(COLOR_ACTUAL)} фактическая {_value(row[c_actual])} об/мин",
+                color=INK_2)
 
     def _show_avg(self, hover_seq: Optional[float]) -> None:
         seq = self._avg_seq
@@ -439,16 +461,18 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _save_plots(self) -> None:
         """Saves what the plots hold at exit next to the pass_NNNN.csv files:
-        plot_session.csv (current and rpm of the current session) and
-        plot_averages.csv (the average current plot)."""
+        plot_session.csv (current and rpm of both motors in the current session)
+        and plot_averages.csv (the average current plot)."""
         out_dir = self._store.csv_dir
         os.makedirs(out_dir, exist_ok=True)
         d = self._data
-        session = pd.DataFrame({"t_s": d.col(d.T), "current_ma": d.col(d.CURRENT),
-                                "set_rpm": d.col(d.SET), "reg_rpm": d.col(d.REG),
-                                "actual_rpm": d.col(d.ACTUAL)})
+        columns = {"t_s": d.col(d.T), "pid_step": d.col(d.PID), "current_ma": d.col(d.CURRENT)}
+        for n, (c_set, c_reg, c_actual) in enumerate(d.MOTORS, 1):
+            columns.update({f"m{n}_set_rpm": d.col(c_set), f"m{n}_reg_rpm": d.col(c_reg),
+                            f"m{n}_actual_rpm": d.col(c_actual)})
+        session = pd.DataFrame(columns)
         # Without the break rows: they only mark lost lines for the curves.
-        session.dropna(subset=["set_rpm"]).to_csv(
+        session.dropna(subset=["m1_set_rpm"]).astype({"pid_step": "int64"}).to_csv(
             os.path.join(out_dir, "plot_session.csv"), index=False)
         self._store.history().astype({"seq": "int64"}).to_csv(
             os.path.join(out_dir, "plot_averages.csv"))
