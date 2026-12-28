@@ -105,21 +105,55 @@ def test_reader_counts_events_the_consumer_did_not_take():
     assert reader.overflowed > 0
 
 
-def test_csv_recorder_numbers_sessions(tmp_path):
-    path = tmp_path / "log.csv"
-    rec = CsvRecorder(str(path))
-    s = Sample(1000, True, MotorReading(100, 100, 150, 160, 148),
-               MotorReading(70, 70, 100, 110, 99), float("nan"))
-    rec.write([s, SessionReset("boot"), s])
-    rec.new_session()
-    rec.write([s])
+def sample(ts_us, current=200.5, pid_step=True):
+    return Sample(ts_us, pid_step, MotorReading(100, 100, 150, 160, 148),
+                  MotorReading(70, 70, 100, 110, 99), current)
+
+
+def test_csv_recorder_columns(tmp_path):
+    rec = CsvRecorder(str(tmp_path))
+    rec.write([sample(1_000_000), sample(1_006_000, float("nan"), pid_step=False)])
+    rec.close()
+    path, = tmp_path.glob("plot_*.csv")
+    assert path.read_text().splitlines() == [
+        "t_s,pid_step,current_ma,m1_set_rpm,m1_reg_rpm,m1_actual_rpm,m2_set_rpm,m2_reg_rpm,m2_actual_rpm",
+        "0.000000,1,200.5,150,160,148,100,110,99",
+        "0.006000,0,,150,160,148,100,110,99",
+    ]
+
+
+def test_csv_recorder_rotate_starts_a_new_file(tmp_path):
+    rec = CsvRecorder(str(tmp_path / "logs"))
+    assert rec.rotate() is None                     # nothing yet: no empty file
+    rec.write([sample(1_000_000), sample(2_000_000)])
+    first = rec.path
+    assert rec.rotate() == first
+    assert rec.path is None and rec.rotate() is None
+    rec.write([sample(3_000_000)])                  # within the same second as the first
+    second = rec.path
     rec.close()
 
-    rows = list(csv.DictReader(path.open()))
-    assert [r["session"] for r in rows] == ["0", "1", "2"]
-    assert rows[0]["current_ma"] == "nan"
-    assert rows[0]["pid_step"] == "1"
-    assert rows[0]["m1_reg_rpm"] == "160"
-    assert rows[0]["m2_reg_rpm"] == "110"
-    assert rows[0]["m2_count"] == "70"
-    assert rec.rows == 3
+    assert first != second
+    with open(first) as a, open(second) as b:
+        assert [r["t_s"] for r in csv.DictReader(a)] == ["0.000000", "1.000000"]
+        # The time goes on, as on the plots.
+        assert [r["t_s"] for r in csv.DictReader(b)] == ["2.000000"]
+
+
+def test_csv_recorder_new_file_after_reset_and_reconnect(tmp_path):
+    rec = CsvRecorder(str(tmp_path))
+    paths = []
+    rec.write([sample(9_000_000)])
+    paths.append(rec.path)
+    rec.write([SessionReset("boot"), sample(300_000)])
+    paths.append(rec.path)
+    rec.new_session()
+    rec.write([sample(5_000_000)])
+    paths.append(rec.path)
+    rec.close()
+    rec.write([sample(6_000_000)])                  # a late reader must not reopen it
+
+    assert len(set(paths)) == 3 == len(list(tmp_path.iterdir()))
+    for path in paths:
+        with open(path) as f:
+            assert [r["t_s"] for r in csv.DictReader(f)] == ["0.000000"]

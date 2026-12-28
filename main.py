@@ -1,10 +1,11 @@
-"""Live plot of the motor telemetry coming from the ESP32-S3 serial port.
+"""Live plot of the motor telemetry from the ESP32-S3, and control of the robot.
 
-Read-only: nothing is ever written to the port.
+Telemetry is read from the serial port (nothing is written to it); commands go
+over MQTT.
 
-    python3 main.py                     # /dev/ttyACM0 @ 921600
+    python3 main.py                     # /dev/ttyACM0 @ 921600, broker on localhost
+    python3 main.py --mqtt-host 192.168.0.10
     python3 main.py --demo              # generated data, no board needed
-    python3 main.py -c 5                # exit after saving 5 averages files
     python3 main.py --list-ports
 """
 
@@ -19,11 +20,11 @@ import time
 from typing import Callable, Optional
 
 import numpy as np
-import pandas as pd
 import pyqtgraph as pg
-from pyqtgraph.Qt import QtCore, QtWidgets
+from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from serial_protocol import LogEvent, Sample, SessionReset
+from robot_commands import DEFAULT_MQTT_HOST, DEFAULT_MQTT_PORT, MAX_RPM, RobotCommands
+from serial_protocol import MOTORS_STOP, LogEvent, Sample, SessionReset
 from serial_reader import (
     DEFAULT_BAUD,
     DEFAULT_PORT,
@@ -32,17 +33,8 @@ from serial_reader import (
     SerialByteSource,
     TelemetryReader,
 )
-from telemetry_store import TelemetryStore
 
 REFRESH_MS = 33
-
-# Size of the sample store (telemetry_store.py): STORE_ROWS rows of STORE_COLS
-# samples each. Every row, once full, gives one point on the average current
-# plot. Lines come ~20 times a second at any speed (pid_step=0 lines included),
-# so 10 x 10 fills in ~5 s and 1000 x 100 in ~1.4 h; after that writing starts
-# over from cell [0, 0].
-STORE_ROWS = 10
-STORE_COLS = 10
 
 # Dark chart theme.
 SURFACE = "#1a1a19"
@@ -60,7 +52,7 @@ COLOR_ACTUAL = "#199e70"
 
 
 class SessionData:
-    """Columns of one session. A NaN row marks lost lines: the curve breaks there."""
+    """Columns of one session. A NaN row marks a loss or a full stop: the curve breaks there."""
 
     T, CURRENT, M1_SET, M1_REG, M1_ACTUAL, M2_SET, M2_REG, M2_ACTUAL, PID = range(9)
     COLS = 9
@@ -77,11 +69,20 @@ class SessionData:
             self.t0_us = s.ts_us
         t = (s.ts_us - self.t0_us) / 1e6
         if s.dropped_before and self.n:
-            self._append((t,) + (math.nan,) * (self.COLS - 1))
+            self._append_break(t)
         self._append((t, s.current_ma,
                       s.m1.set_rpm, s.m1.reg_rpm, s.m1.actual_rpm,
                       s.m2.set_rpm, s.m2.reg_rpm, s.m2.actual_rpm,
                       float(s.pid_step)))
+
+    def add_break(self) -> None:
+        """Breaks the curves after the last sample."""
+        if self.n:
+            self._append_break(self._rows[self.T, self.n - 1])
+
+    def last(self) -> Optional[int]:
+        """Index of the last sample, skipping the break rows."""
+        return self.nearest(math.inf)
 
     def col(self, i: int) -> np.ndarray:
         return self._rows[i, :self.n]
@@ -92,14 +93,20 @@ class SessionData:
             return None
         times = self.col(self.T)
         i = int(np.searchsorted(times, t))
-        candidates = [j for j in (i - 1, i, i + 1)
-                      if 0 <= j < self.n and not math.isnan(self._rows[self.M1_SET, j])]
+        # Two break rows can stand next to each other: look a few rows around.
+        candidates = [j for j in range(max(0, i - 3), min(self.n, i + 3))
+                      if not math.isnan(self._rows[self.M1_SET, j])]
         if not candidates:
             return None
+        if t == math.inf:
+            return candidates[-1]
         return min(candidates, key=lambda j: abs(times[j] - t))
 
     def row(self, i: int) -> np.ndarray:
         return self._rows[:, i]
+
+    def _append_break(self, t: float) -> None:
+        self._append((t,) + (math.nan,) * (self.COLS - 1))
 
     def _append(self, row) -> None:
         if self.n == self._rows.shape[1]:
@@ -119,25 +126,19 @@ def _value(v: float, fmt: str = "{:.0f}") -> str:
 
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, make_source: Callable[[], object], raw_echo: bool,
-                 recorder: Optional[CsvRecorder], window_s: float, averages_dir: str,
-                 max_files: Optional[int] = None) -> None:
+                 recorder: CsvRecorder, window_s: float,
+                 commands: Optional[RobotCommands]) -> None:
         super().__init__()
         self._make_source = make_source
         self._raw_echo = raw_echo
         self._recorder = recorder
-        self._max_files = max_files     # close after saving this many averages files
+        self._commands = commands       # None in the demo: it must not drive a real robot
         self._reader: Optional[TelemetryReader] = None
         self._data = SessionData()
         self._session = 1
         self._session_note = ""
         self._last_log = ""
         self._hover_t: Optional[float] = None
-
-        # Not reset by a new session: it keeps everything until it fills up.
-        self._store = TelemetryStore(STORE_ROWS, STORE_COLS, csv_dir=averages_dir)
-        self._store_wraps_seen = 0
-        self._avg_seq = self._avg_row = self._avg_current = np.empty(0)
-        self._hover_seq: Optional[float] = None
 
         self._build_ui(window_s)
         self._start_reader()
@@ -152,10 +153,7 @@ class MainWindow(QtWidgets.QMainWindow):
         pg.setConfigOptions(antialias=True, background=SURFACE, foreground=MUTED)
 
         self._conn_label = QtWidgets.QLabel()
-        self._store_label = QtWidgets.QLabel()     # stays empty until the store fills up
-        # The text has a long file path: without this the window grows to fit it.
-        self._store_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
-                                        QtWidgets.QSizePolicy.Policy.Preferred)
+        self._mqtt_label = QtWidgets.QLabel()
         self._follow = QtWidgets.QCheckBox("Следить за новыми данными")
         self._follow.setChecked(True)
         self._follow.toggled.connect(self._on_follow_toggled)
@@ -169,12 +167,39 @@ class MainWindow(QtWidgets.QMainWindow):
 
         controls = QtWidgets.QHBoxLayout()
         controls.addWidget(self._conn_label)
-        controls.addSpacing(16)
-        controls.addWidget(self._store_label, 1)     # takes the free space
+        controls.addStretch(1)
         controls.addWidget(self._follow)
         controls.addWidget(QtWidgets.QLabel("Окно:"))
         controls.addWidget(self._window)
         controls.addWidget(reconnect)
+
+        self._speed = QtWidgets.QLineEdit("150")
+        self._speed.setValidator(QtGui.QIntValidator(0, MAX_RPM, self))
+        self._speed.setMaximumWidth(80)
+        self._speed.setToolTip(f"0..{MAX_RPM} об/мин, одна скорость на оба мотора")
+        self._speed.returnPressed.connect(self._send_speed)
+        self._speed_button = QtWidgets.QPushButton("Задать скорость")
+        self._speed_button.clicked.connect(self._send_speed)
+        self._stop_button = QtWidgets.QPushButton("Остановить")
+        self._stop_button.clicked.connect(self._send_stop)
+        save = QtWidgets.QPushButton("Сохранить данные")
+        save.setToolTip("Закончить текущий файл и писать дальше в новый")
+        save.clicked.connect(self._save_data)
+        self._note_label = QtWidgets.QLabel()       # what the last button did
+        # It may hold a long file path: without this the window grows to fit it.
+        self._note_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                                       QtWidgets.QSizePolicy.Policy.Preferred)
+
+        robot = QtWidgets.QHBoxLayout()
+        robot.addWidget(self._mqtt_label)
+        robot.addSpacing(16)
+        robot.addWidget(QtWidgets.QLabel("Скорость, об/мин:"))
+        robot.addWidget(self._speed)
+        robot.addWidget(self._speed_button)
+        robot.addWidget(self._stop_button)
+        robot.addSpacing(16)
+        robot.addWidget(save)
+        robot.addWidget(self._note_label, 1)
 
         self._graphics = pg.GraphicsLayoutWidget()
         self._graphics.installEventFilter(self)
@@ -208,17 +233,6 @@ class MainWindow(QtWidgets.QMainWindow):
                            plot.plot(pen=pen(COLOR_ACTUAL), connect="finite"))
                           for plot in self._p_motors]
 
-        # Averages of the store rows. Its own x axis: a row can span sessions,
-        # so session time does not apply to it.
-        self._p_avg = self._graphics.addPlot(row=3, col=0)
-        self._p_avg.setLabel("left", "мА")
-        self._p_avg.setLabel("bottom", f"номер усреднения (одна строка массива = {STORE_COLS} сэмплов)")
-        self._p_avg.showGrid(x=True, y=True, alpha=0.2)
-        self._p_avg.setMenuEnabled(False)
-        self._c_avg = self._p_avg.plot(pen=pen(COLOR_CURRENT), connect="finite",
-                                       symbol="o", symbolSize=8, symbolBrush=COLOR_CURRENT,
-                                       symbolPen=pg.mkPen(SURFACE, width=2))
-
         cursor_pen = pg.mkPen(MUTED, width=1)
         self._cursors = []
         for plot in self._time_plots:
@@ -226,9 +240,6 @@ class MainWindow(QtWidgets.QMainWindow):
             line.setVisible(False)
             plot.addItem(line, ignoreBounds=True)
             self._cursors.append(line)
-        self._avg_cursor = pg.InfiniteLine(angle=90, movable=False, pen=cursor_pen)
-        self._avg_cursor.setVisible(False)
-        self._p_avg.addItem(self._avg_cursor, ignoreBounds=True)
         self._graphics.scene().sigMouseMoved.connect(self._on_mouse_moved)
 
         self._stats_label = QtWidgets.QLabel()
@@ -239,11 +250,11 @@ class MainWindow(QtWidgets.QMainWindow):
         layout = QtWidgets.QVBoxLayout(central)
         layout.setContentsMargins(8, 8, 8, 0)
         layout.addLayout(controls)
+        layout.addLayout(robot)
         layout.addWidget(self._graphics, 1)
         self.setCentralWidget(central)
         self.resize(1200, 1000)
         self._show_values(None)
-        self._show_avg(None)
 
     # --- Reader --------------------------------------------------------------
 
@@ -256,8 +267,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _reconnect(self) -> None:
         if self._reader is not None:
             self._reader.stop()
-        if self._recorder is not None:
-            self._recorder.new_session()
+        self._recorder.new_session()
         self._new_session("переподключение")
         self._start_reader()
 
@@ -267,36 +277,50 @@ class MainWindow(QtWidgets.QMainWindow):
         self._data = SessionData()
         self._redraw()
 
+    # --- Robot and files -----------------------------------------------------
+
+    def _send_speed(self) -> None:
+        # Enter in the field comes here past the disabled button.
+        if self._commands is None or not self._speed.hasAcceptableInput():
+            return
+        rpm = int(self._speed.text())
+        self._show_sent(self._commands.set_speed(rpm), f"скорость {rpm} об/мин")
+
+    def _send_stop(self) -> None:
+        if self._commands is not None:
+            self._show_sent(self._commands.stop(), "остановка")
+
+    def _show_sent(self, sent: bool, what: str) -> None:
+        self._show_note(f"Отправлено: {what}" if sent else f"Не отправлено, нет связи с брокером: {what}")
+
+    def _save_data(self) -> None:
+        path = self._recorder.rotate()
+        self._show_note(f"Сохранено: {path}" if path else "Сохранять нечего: новых данных ещё нет")
+
+    def _show_note(self, text: str) -> None:
+        self._note_label.setText(f"{time.strftime('%H:%M:%S')} {text}")
+        self._note_label.setToolTip(text)      # the label may be cut off
+
     # --- Refresh -------------------------------------------------------------
 
     def _tick(self) -> None:
-        changed = avg_changed = False
+        changed = False
         for ev in self._reader.drain():
             if isinstance(ev, Sample):
                 self._data.add(ev)
-                avg_changed |= self._store.add(ev, self._session)
                 changed = True
-                if self._store.wraps == self._max_files:
-                    break   # the last file is saved: the rest would start one more
             elif isinstance(ev, SessionReset):
                 self._new_session(f"ресет платы ({ev.reason})")
             elif isinstance(ev, LogEvent):
                 self._last_log = f"L,{ev.subsystem},{ev.event}"
+                if (ev.subsystem, ev.event) == MOTORS_STOP:
+                    self._data.add_break()
 
         if changed:
             self._redraw()
-        if avg_changed:
-            self._redraw_avg()
-        if self._store.wraps != self._store_wraps_seen:
-            self._store_wraps_seen = self._store.wraps
-            self._notify_store_full()
-            if self._store.wraps == self._max_files:
-                self.close()
-                return
         if self._follow.isChecked():
             self._follow_latest()
         self._show_values(self._hover_t)
-        self._show_avg(self._hover_seq)
         self._update_status()
 
     def _redraw(self) -> None:
@@ -310,22 +334,6 @@ class MainWindow(QtWidgets.QMainWindow):
         for curves, cols in zip(self._c_motors, d.MOTORS):
             for curve, c in zip(curves, cols):
                 curve.setData(t[fresh], d.col(c)[fresh])
-
-    def _redraw_avg(self) -> None:
-        h = self._store.history()
-        self._avg_seq = h["seq"].to_numpy()
-        self._avg_row = h.index.to_numpy()
-        self._avg_current = h["current_ma"].to_numpy()
-        self._c_avg.setData(self._avg_seq, self._avg_current)
-
-    def _notify_store_full(self) -> None:
-        s = self._store
-        text = (f"Массив {s.rows}×{s.cols} заполнен (раз: {s.wraps}), "
-                f"усреднения сохранены в {s.last_saved}, "
-                f"запись идёт с ячейки [0, 0] поверх старых данных")
-        print(f"{time.strftime('%H:%M:%S')} {text}", file=sys.stderr)
-        self._store_label.setText(f'<span style="color:{WARNING}">⚠</span> {text}')
-        self._store_label.setToolTip(text)     # the label may be cut off
 
     def _follow_latest(self) -> None:
         if self._data.n == 0:
@@ -354,24 +362,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 break
         else:
             self._hover_t = None
-        if self._p_avg.sceneBoundingRect().contains(pos):
-            self._hover_seq = self._p_avg.getViewBox().mapSceneToView(pos).x()
-        else:
-            self._hover_seq = None
         self._show_values(self._hover_t)
-        self._show_avg(self._hover_seq)
 
     def eventFilter(self, obj, event) -> bool:
         if obj is self._graphics and event.type() == QtCore.QEvent.Type.Leave:
-            self._hover_t = self._hover_seq = None
+            self._hover_t = None
             self._show_values(None)
-            self._show_avg(None)
         return super().eventFilter(obj, event)
 
     def _show_values(self, hover_t: Optional[float]) -> None:
         d = self._data
-        # A break row always comes before a sample, so the last row is a sample.
-        i = d.nearest(hover_t) if hover_t is not None else (d.n - 1 if d.n else None)
+        i = d.nearest(hover_t) if hover_t is not None else d.last()
         row = d.row(i) if i is not None else np.full(d.COLS, math.nan)
 
         for line in self._cursors:
@@ -393,30 +394,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"{_swatch(COLOR_ACTUAL)} фактическая {_value(row[c_actual])} об/мин",
                 color=INK_2)
 
-    def _show_avg(self, hover_seq: Optional[float]) -> None:
-        seq = self._avg_seq
-        if not len(seq):
-            i = None
-        elif hover_seq is None:
-            i = len(seq) - 1
-        else:
-            i = int(np.abs(seq - hover_seq).argmin())
-
-        self._avg_cursor.setVisible(hover_seq is not None and i is not None)
-        if hover_seq is not None and i is not None:
-            self._avg_cursor.setPos(seq[i])
-
-        where = "курсор" if hover_seq is not None else "последнее"
-        which = "—" if i is None else f"№{seq[i]:.0f}, строка {self._avg_row[i]}"
-        current = math.nan if i is None else self._avg_current[i]
-        s = self._store
-        self._p_avg.setTitle(
-            f"Средний ток по строке массива {_value(current, '{:.3f}')} мА"
-            f'&nbsp;&nbsp;&nbsp;<span style="color:{MUTED}">{where}: {which}'
-            f"&nbsp;&nbsp;·&nbsp;&nbsp;массив {s.rows}×{s.cols}, "
-            f"следующая ячейка [{s.row}, {s.col}]</span>",
-            color=INK_2)
-
     def _update_status(self) -> None:
         r = self._reader
         if r.error:
@@ -430,6 +407,17 @@ class MainWindow(QtWidgets.QMainWindow):
             session += f" (начата: {self._session_note})"
         self._conn_label.setText(f"{conn} &nbsp;·&nbsp; {session}")
 
+        online = self._commands is not None and self._commands.connected
+        if self._commands is None:
+            mqtt = f'<span style="color:{MUTED}">○</span> MQTT отключён (демо)'
+        elif online:
+            mqtt = f'<span style="color:{GOOD}">●</span> MQTT {self._commands.host}'
+        else:
+            mqtt = f'<span style="color:{WARNING}">○</span> MQTT {self._commands.host}: нет связи'
+        self._mqtt_label.setText(mqtt)
+        self._speed_button.setEnabled(online and self._speed.hasAcceptableInput())
+        self._stop_button.setEnabled(online)
+
         s = r.stats()
         parts = [
             f"байт {r.bytes_read}",
@@ -442,41 +430,22 @@ class MainWindow(QtWidgets.QMainWindow):
             f"ресетов {s.resets}",
             f"wrap {s.wraps}",
             f"переполнение очереди {r.overflowed}",
-            f"в массив записано {self._store.stored}, усреднений {self._store.averaged}",
         ]
-        if self._recorder is not None:
-            parts.append(f"CSV {self._recorder.rows} строк → {self._recorder.path}")
+        path = self._recorder.path
+        parts.append(f"файл {os.path.basename(path)}: {self._recorder.rows} строк" if path
+                     else "файл: ждёт данных")
         if self._last_log:
-            parts.append(f"лог: {self._last_log}")
+            parts.insert(0, f"лог: {self._last_log}")     # first: the end may be cut off
         self._stats_label.setText("  ·  ".join(parts))
 
     def closeEvent(self, event) -> None:
         self._timer.stop()
         if self._reader is not None:
             self._reader.stop()
-        if self._recorder is not None:
-            self._recorder.close()
-        self._save_plots()
+        self._recorder.close()
+        if self._commands is not None:
+            self._commands.close()
         super().closeEvent(event)
-
-    def _save_plots(self) -> None:
-        """Saves what the plots hold at exit next to the pass_NNNN.csv files:
-        plot_session.csv (current and rpm of both motors in the current session)
-        and plot_averages.csv (the average current plot)."""
-        out_dir = self._store.csv_dir
-        os.makedirs(out_dir, exist_ok=True)
-        d = self._data
-        columns = {"t_s": d.col(d.T), "pid_step": d.col(d.PID), "current_ma": d.col(d.CURRENT)}
-        for n, (c_set, c_reg, c_actual) in enumerate(d.MOTORS, 1):
-            columns.update({f"m{n}_set_rpm": d.col(c_set), f"m{n}_reg_rpm": d.col(c_reg),
-                            f"m{n}_actual_rpm": d.col(c_actual)})
-        session = pd.DataFrame(columns)
-        # Without the break rows: they only mark lost lines for the curves.
-        session.dropna(subset=["m1_set_rpm"]).astype({"pid_step": "int64"}).to_csv(
-            os.path.join(out_dir, "plot_session.csv"), index=False)
-        self._store.history().astype({"seq": "int64"}).to_csv(
-            os.path.join(out_dir, "plot_averages.csv"))
-        print(f"{time.strftime('%H:%M:%S')} Данные графиков сохранены в {out_dir}", file=sys.stderr)
 
 
 def list_ports() -> None:
@@ -489,16 +458,9 @@ def list_ports() -> None:
         print(f"{p.device}\t{p.description}\t{p.hwid}")
 
 
-def positive_int(text: str) -> int:
-    n = int(text)
-    if n < 1:
-        raise argparse.ArgumentTypeError(f"нужно целое число больше 0, получено {text}")
-    return n
-
-
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
-        description="Живой график телеметрии мотора из serial-порта ESP32-S3 (только чтение).")
+        description="Живой график телеметрии мотора из serial-порта ESP32-S3 и управление роботом по MQTT.")
     ap.add_argument("--port", default=DEFAULT_PORT, help=f"serial-порт (по умолчанию {DEFAULT_PORT})")
     ap.add_argument("--baud", type=int, default=DEFAULT_BAUD, help=f"скорость (по умолчанию {DEFAULT_BAUD})")
     ap.add_argument("--no-dtr", action="store_true",
@@ -506,16 +468,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--list-ports", action="store_true", help="показать порты и выйти")
     ap.add_argument("--demo", action="store_true", help="сгенерированные данные вместо порта")
     ap.add_argument("--raw", action="store_true", help="дублировать сырые байты в stdout")
-    ap.add_argument("--record", metavar="FILE", help="писать сэмплы в CSV")
-    ap.add_argument("--averages", metavar="DIR",
-                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs",
-                                         time.strftime("averages_%Y%m%d_%H%M%S")),
-                    help="папка, куда при каждом заполнении массива сохраняются усреднения, "
-                         "отдельным файлом pass_NNNN.csv, а при выходе — данные графиков "
-                         "в plot_session.csv и plot_averages.csv "
-                         "(по умолчанию logs/averages_<дата>_<время>)")
-    ap.add_argument("-c", "--count", type=positive_int, metavar="K",
-                    help="выйти после сохранения K файлов усреднений (по умолчанию работать без ограничения)")
+    ap.add_argument("--logs", metavar="DIR",
+                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs"),
+                    help="папка для файлов plot_<дата>_<время>.csv (по умолчанию logs/)")
+    ap.add_argument("--mqtt-host", default=DEFAULT_MQTT_HOST,
+                    help=f"адрес MQTT-брокера (по умолчанию {DEFAULT_MQTT_HOST})")
+    ap.add_argument("--mqtt-port", type=int, default=DEFAULT_MQTT_PORT,
+                    help=f"порт MQTT-брокера (по умолчанию {DEFAULT_MQTT_PORT})")
     ap.add_argument("--window", type=float, default=30.0, help="ширина окна по времени, с (по умолчанию 30)")
     return ap.parse_args(argv)
 
@@ -532,10 +491,13 @@ def main(argv=None) -> int:
         def make_source():
             return SerialByteSource(args.port, args.baud, no_dtr=args.no_dtr)
 
-    recorder = CsvRecorder(args.record) if args.record else None
+    recorder = CsvRecorder(args.logs)
+    commands = None if args.demo else RobotCommands(args.mqtt_host, args.mqtt_port)
+    if commands is not None:
+        commands.start()
 
     app = QtWidgets.QApplication(sys.argv[:1])
-    window = MainWindow(make_source, args.raw, recorder, args.window, args.averages, args.count)
+    window = MainWindow(make_source, args.raw, recorder, args.window, commands)
     # Ctrl+C in the terminal closes the window properly (the CSV gets closed too).
     signal.signal(signal.SIGINT, lambda *_: window.close())
     window.show()

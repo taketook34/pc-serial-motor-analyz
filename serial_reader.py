@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import math
+import os
 import random
 import sys
 import threading
@@ -21,7 +22,6 @@ from serial_protocol import (
     ENCODER_ROTATE_TICKS,
     LINE_PERIOD_US,
     PID_PERIOD_US,
-    SAMPLE_FIELDS,
     US_IN_MINUTE,
     Event,
     ParserStats,
@@ -244,7 +244,7 @@ class DemoByteSource:
         self._pending += bytes(self._rng.randrange(0x80, 0x100) for _ in range(24)) + b"\n"
         self._pending += (b"ESP-ROM:esp32s3-20210327\r\n"
                           b"rst:0xc (RTC_SW_CPU_RST),boot:0x8 (SPI_FAST_FLASH_BOOT)\r\n")
-        self._pending += b"L,ina226_,ok\r\nL,model,start_core1\n"
+        self._pending += b"L,ina226_,ok\r\nL,collect,start_core1\n"
         self._ts_us = 320_000
         self._reset_motors()
         self._tick = 0
@@ -254,46 +254,90 @@ class DemoByteSource:
 # --- Recorder --------------------------------------------------------------
 
 class CsvRecorder:
-    """Writes samples to disk as they arrive.
+    """Writes every sample to disk as it arrives, into plot_<date>_<time>.csv.
 
-    Outlives any single reader, so a reconnect does not cut the file. Sessions
-    are numbered: a board reset or a reconnect starts the next one.
+    A file is created with its first sample, so there are no empty ones.
+    rotate() ends the current file and the next sample starts another. A board
+    reset or a reconnect does the same, because the time starts over there.
+    t_s counts from the first sample of the session, like on the plots.
     """
 
-    FIELDS = ("session",) + SAMPLE_FIELDS
+    FIELDS = ("t_s", "pid_step", "current_ma",
+              "m1_set_rpm", "m1_reg_rpm", "m1_actual_rpm",
+              "m2_set_rpm", "m2_reg_rpm", "m2_actual_rpm")
 
-    def __init__(self, path: str, flush_every: int = 2000) -> None:
-        self.path = path
-        self.rows = 0
+    def __init__(self, out_dir: str, flush_every: int = 200) -> None:
+        self.out_dir = out_dir
+        self.path: Optional[str] = None     # the file being written, None between files
+        self.rows = 0                       # rows in it
         self._flush_every = flush_every
-        self._unflushed = 0
-        self._session = 0
+        self._t0_us: Optional[int] = None
+        self._file = None
+        self._writer = None
+        self._closed = False
         self._lock = threading.Lock()
-        self._file = open(path, "w", newline="", encoding="utf-8")
-        self._writer = csv.writer(self._file)
-        self._writer.writerow(self.FIELDS)
 
     def write(self, events: Iterable[Event]) -> None:
         with self._lock:
             for ev in events:
                 if isinstance(ev, SessionReset):
-                    self._session += 1
-                elif isinstance(ev, Sample):
-                    self._writer.writerow((self._session, *ev.values()))
-                    self.rows += 1
-                    self._unflushed += 1
-            if self._unflushed >= self._flush_every:
-                self._file.flush()
-                self._unflushed = 0
+                    self._end_file()
+                    self._t0_us = None
+                elif isinstance(ev, Sample) and not self._closed:
+                    self._write_sample(ev)
+
+    def rotate(self) -> Optional[str]:
+        """Ends the current file. Returns its path, None if there was nothing."""
+        with self._lock:
+            return self._end_file()
 
     def new_session(self) -> None:
         with self._lock:
-            self._session += 1
+            self._end_file()
+            self._t0_us = None
 
     def close(self) -> None:
         with self._lock:
-            if not self._file.closed:
-                self._file.close()
+            self._end_file()
+            self._closed = True
+
+    def _write_sample(self, s: Sample) -> None:
+        if self._t0_us is None:
+            self._t0_us = s.ts_us
+        if self._file is None:
+            self._start_file()
+        self._writer.writerow((
+            f"{(s.ts_us - self._t0_us) / 1e6:.6f}", int(s.pid_step),
+            "" if math.isnan(s.current_ma) else s.current_ma,
+            s.m1.set_rpm, s.m1.reg_rpm, s.m1.actual_rpm,
+            s.m2.set_rpm, s.m2.reg_rpm, s.m2.actual_rpm))
+        self.rows += 1
+        if self.rows % self._flush_every == 0:
+            self._file.flush()
+
+    def _start_file(self) -> None:
+        os.makedirs(self.out_dir, exist_ok=True)
+        base = os.path.join(self.out_dir, time.strftime("plot_%Y%m%d_%H%M%S"))
+        path, n = base + ".csv", 1
+        while True:
+            try:
+                # "x": never overwrite, two files may start within one second.
+                self._file = open(path, "x", newline="", encoding="utf-8")
+                break
+            except FileExistsError:
+                n += 1
+                path = f"{base}_{n}.csv"
+        self.path = path
+        self.rows = 0
+        self._writer = csv.writer(self._file)
+        self._writer.writerow(self.FIELDS)
+
+    def _end_file(self) -> Optional[str]:
+        if self._file is None:
+            return None
+        self._file.close()
+        path, self._file, self._writer, self.path = self.path, None, None, None
+        return path
 
 
 # --- Reader thread ---------------------------------------------------------

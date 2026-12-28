@@ -63,7 +63,7 @@ def test_first_line_is_discarded_even_if_complete():
 
 
 def test_byte_by_byte_gives_the_same_result_as_one_chunk():
-    stream = (PRIME + b"".join(windows(5)) + b"L,model,start_core1\n"
+    stream = (PRIME + b"".join(windows(5)) + b"L,collect,start_core1\n"
               + b"\xff\xfe junk\n" + b"X,diag,1\n" + b"".join(windows(3, ts=2_000_000, count=500)))
 
     whole_events, whole = parse(stream)
@@ -137,7 +137,7 @@ def test_broken_lines_are_bad_lines():
         b"D,-5,1,100,100,150,150,150,90,90,150,150,150,200.000\n",    # negative timestamp
         b"D,1000,2,100,100,150,150,150,90,90,150,150,150,200.000\n",  # pid_step not 0/1
         b"D,1000,-1,100,100,150,150,150,90,90,150,150,150,200.000\n", # pid_step not 0/1
-        b"L,model\n",                                                 # log line too short
+        b"L,collect\n",                                                 # log line too short
     ]
     events, p = parse(PRIME + b"".join(lines))
     assert events == []
@@ -184,24 +184,39 @@ def test_lines_alternate_pid_step():
     assert p.stats.dropped == 0
 
 
-def test_timestamp_gap_counts_lost_lines():
+def test_fast_lines_with_a_rare_flag_are_not_a_loss():
+    # A line every 6 ms, the flag on the first line after each 100 ms window.
+    delta = ticks_per_window(150)
+    lines, count, next_window = [], 0, PID_PERIOD_US
+    for t in range(6_000, 1_000_000, 6_000):
+        fresh = t >= next_window
+        if fresh:
+            next_window += PID_PERIOD_US
+            count += delta
+        lines.append(d(1_000_000 + t, count, delta if count else 0, pid=int(fresh)))
+    events, p = parse(PRIME + b"".join(lines))
+    got = samples(events)
+    assert len(got) == len(lines)
+    assert sum(s.pid_step for s in got) == 9
+    assert p.stats.dropped == 0
+
+
+def test_lost_fresh_lines_are_one_loss():
     w = windows(10)
     events, p = parse(PRIME + b"".join(w[:8] + w[12:]))
-    got = samples(events)
-    assert [s.dropped_before for s in got] == [0] * 8 + [4] + [0] * 7
-    assert p.stats.dropped == 4
+    assert [s.dropped_before for s in samples(events)] == [0] * 8 + [1] + [0] * 7
+    assert p.stats.dropped == 1
 
 
-def test_one_lost_repeat_line_is_seen():
-    # Fresh, (repeat lost), fresh: the counts add up, the step and the order do not.
+def test_lost_repeat_line_is_not_counted():
     w = windows(3)
-    events, p = parse(PRIME + w[0] + w[1] + w[2] + w[4] + w[5])
-    assert [s.dropped_before for s in samples(events)] == [0, 0, 0, 1, 0]
+    events, _ = parse(PRIME + w[0] + w[1] + w[2] + w[4] + w[5])
+    assert [s.dropped_before for s in samples(events)] == [0] * 5
 
 
 def test_one_lost_fresh_line_is_seen_by_count_alone():
-    # Repeat, (fresh lost), repeat, with the time step faked to one line: the
-    # second repeat's count is the lost window's, not the previous line's.
+    # Repeat, (fresh lost), repeat: the second repeat's count is the lost
+    # window's, not the previous line's.
     events, p = parse(PRIME
                       + d(1_000_000, 1000, 73, pid=0)
                       + d(1_050_000, 1073, 73, pid=0))
@@ -227,17 +242,15 @@ def test_changing_speed_and_timer_jitter_are_not_a_loss():
     assert p.stats.dropped == 0
 
 
-def test_gap_with_both_motors_stopped_counts_lost_lines():
-    # delta = 0 and count standing still: only the time step shows the loss.
+def test_time_gap_with_both_motors_stopped_is_not_a_loss():
     events, p = parse(PRIME
                       + d(1_000_000, 500, 0, set_rpm=0, reg=0, act=0, pid=1)
                       + d(1_150_000, 500, 0, set_rpm=0, reg=0, act=0, pid=0))
-    assert [s.dropped_before for s in samples(events)] == [0, 2]
+    assert [s.dropped_before for s in samples(events)] == [0, 0]
 
 
 def test_count_jump_of_one_motor_reveals_loss():
-    # The time step and the order look right, but motor 2's count moved in a
-    # line that should only repeat the window.
+    # Motor 2's count moved in a line that should only repeat the window.
     events, p = parse(PRIME
                       + d(1_000_000, 1000, 73, m2=(2000, 50, 100, 100, 102), pid=1)
                       + d(1_050_000, 1000, 73, m2=(2100, 50, 100, 100, 102), pid=0))
@@ -245,29 +258,28 @@ def test_count_jump_of_one_motor_reveals_loss():
 
 
 def test_new_target_is_not_a_loss():
-    # MotorController::set() moves the window baseline of that motor: its
-    # count jumps by more than delta.
+    # MotorController::set() keeps the window, so the count still adds up.
     events, p = parse(PRIME
                       + d(1_000_000, 1000, 73, set_rpm=150, act=150, pid=0)
-                      + d(1_050_000, 1250, 60, set_rpm=250, act=123, pid=1))
+                      + d(1_050_000, 1060, 60, set_rpm=250, act=123, pid=1))
     assert [s.dropped_before for s in samples(events)] == [0, 0]
     assert p.stats.dropped == 0
 
 
-def test_new_target_of_one_motor_keeps_the_other_and_time_checked():
-    m2_first = (2000, 50, 100, 100, 102)
-    # Motor 1 got a new target, motor 2's count does not add up.
-    events, _ = parse(PRIME
-                      + d(1_000_000, 1000, 73, m2=m2_first, pid=0)
-                      + d(1_050_000, 1250, 60, set_rpm=250, act=123,
-                          m2=(2100, 50, 100, 100, 102), pid=1))
-    assert [s.dropped_before for s in samples(events)] == [0, 1]
-    # Motor 1 got a new target, the time step is three lines.
-    events, _ = parse(PRIME
-                      + d(1_000_000, 1000, 73, m2=m2_first, pid=0)
-                      + d(1_150_000, 1250, 60, set_rpm=250, act=123,
-                          m2=(2050, 50, 100, 100, 102), pid=1))
-    assert [s.dropped_before for s in samples(events)] == [0, 2]
+def test_count_moved_during_a_full_stop_is_not_a_loss():
+    # The ticks between the last window and the stop never get a line.
+    events, p = parse(PRIME + d(1_000_000, 1000, 73) + b"L,motors,stop\nL,motors,run\n"
+                      + d(9_000_000, 1031, 0, pid=0) + d(9_050_000, 1104, 73, pid=1)
+                      + d(9_100_000, 1300, 73, pid=1))
+    # Only the first line after the stop is let through unchecked.
+    assert [s.dropped_before for s in samples(events)] == [0, 0, 0, 1]
+    assert p.stats.resets == 0
+
+
+def test_board_reset_while_stopped_is_a_reset():
+    events, p = parse(PRIME + d(9_000_000, 1000, 73) + b"L,motors,stop\nL,collect,start_core1\n"
+                      + d(300_000, 0, 0, pid=0))
+    assert p.stats.resets == 1
 
 
 # --- Resets and rollover ---------------------------------------------------
@@ -283,7 +295,7 @@ def test_timestamp_going_back_starts_a_new_session():
 
 
 def test_boot_log_lines_reset_once():
-    boot = b"L,ina226_,ok\r\nL,model,start_core1\n"
+    boot = b"L,ina226_,ok\r\nL,collect,start_core1\n"
     events, p = parse(PRIME + b"".join(windows(3, ts=50_000_000)) + boot
                       + b"".join(windows(2, ts=300_000)))
     resets = [e for e in events if isinstance(e, SessionReset)]
@@ -291,11 +303,11 @@ def test_boot_log_lines_reset_once():
     assert p.stats.resets == 1
     # The reset comes before the boot line that revealed it.
     i = events.index(resets[0])
-    assert events[i + 1] == LogEvent("model", "start_core1")
+    assert events[i + 1] == LogEvent("collect", "start_core1")
 
 
 def test_boot_log_line_before_any_sample_is_not_a_reset():
-    events, p = parse(PRIME + b"L,model,start_core1\n" + b"".join(windows(2)))
+    events, p = parse(PRIME + b"L,collect,start_core1\n" + b"".join(windows(2)))
     assert p.stats.resets == 0
 
 

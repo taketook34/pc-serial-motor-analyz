@@ -11,12 +11,11 @@ Lines the firmware sends (fields separated by ',', lines end with '\\n'):
         <motor> = <count>,<delta>,<setRpm>,<regRpm>,<actualRpm>
         currentmA is the total current of both motors (one INA226)
 
-A line goes out every LINE_PERIOD_US, a window closes every PID_PERIOD_US, so
-the lines alternate 1,0,1,0,... The rpm of a line is the average over the
-window that ended at its last pid_step=1 line; the current is an instant
-reading at the line's own timestamp. In a pid_step=1 line the current is the
-END of the window its rpm was measured over.
-    L,<subsystem>,<event>           e.g. L,model,start_core1
+The firmware chooses how often lines go out, and pid_step=1 comes whenever a
+window has closed since the previous line (about every PID_PERIOD_US). Nothing
+here relies on the line rate or on the order of the flags. The rpm of a line is
+the average over the last closed window; the current is an instant reading.
+    L,<subsystem>,<event>           e.g. L,collect,start_core1
 
 Every problem in the stream is handled by skipping the line and counting it,
 never by raising: ParserStats is what tells a wrong baud (bad_lines grows fast)
@@ -31,10 +30,9 @@ from dataclasses import dataclass
 from typing import List, Optional, Union
 
 # --- Firmware constants (esp-fw/motor.h) -----------------------------------
-# One timer in the firmware: a line every LINE_PERIOD_US (LINE_PERIOD_MS), and
-# on every second line the measurement window of both motors closes with a PID
-# step, every PID_PERIOD_US (REPORT_PERIOD_MS). Lines come ~20 times a second
-# at any speed, a stopped motor included.
+# PID_PERIOD_US is the encoder window (REPORT_PERIOD_MS). LINE_PERIOD_US is only
+# the line rate of the demo generator: the real one depends on the firmware's
+# pollTime, and the parser does not use it.
 ENCODER_ROTATE_TICKS = 292
 US_IN_MINUTE = 60_000_000
 PID_PERIOD_US = 100_000
@@ -45,10 +43,6 @@ LINE_PERIOD_US = 50_000
 # bootloader output). The firmware never sends a line longer than 192 bytes.
 MAX_LINE_BYTES = 4096
 
-# The step to the previous line is compared against the line period; a step
-# longer than this factor means lines were lost in between.
-DROP_FACTOR = 1.8
-
 # The timestamp is int64 esp_timer_get_time() and never wraps in practice.
 # The unwrap below is only for a firmware that switches to 32-bit micros():
 # it applies to raw values that fit in 32 bits, and WRAP_WINDOW_US must cover
@@ -56,9 +50,12 @@ DROP_FACTOR = 1.8
 WRAP_32 = 1 << 32
 WRAP_WINDOW_US = 20 * PID_PERIOD_US
 
-# Log event the firmware sends once per boot (L,model,start_core1). Seeing it
+# Log event the firmware sends once per boot (L,collect,start_core1). Seeing it
 # after samples means the board restarted.
 BOOT_EVENT_PREFIX = "start_"
+
+# Log event of a full stop: no D lines follow until the next speed command.
+MOTORS_STOP = ("motors", "stop")
 
 D_FIELDS = 14
 
@@ -78,28 +75,15 @@ class MotorReading:
     actual_rpm: int         # measured by the encoder
 
 
-MOTOR_FIELDS = ("count", "delta", "set_rpm", "reg_rpm", "actual_rpm")
-
-
 @dataclass(frozen=True)
 class Sample:
     """One D line: the current at ts_us and the last closed window of each motor."""
     ts_us: int              # line time, unwrapped; restarts after SessionReset
-    pid_step: bool          # True: the window closed at ts_us; False: m1/m2 repeat the previous line
+    pid_step: bool          # True: m1/m2 are a new window; False: they repeat the previous line
     m1: MotorReading
     m2: MotorReading
     current_ma: float       # both motors together; NaN if the firmware sent nan/inf
-    dropped_before: int = 0  # estimated lines lost right before this one
-
-    def values(self) -> tuple:
-        """The fields in the order of SAMPLE_FIELDS."""
-        return (self.ts_us, int(self.pid_step), *vars(self.m1).values(), *vars(self.m2).values(),
-                self.current_ma, self.dropped_before)
-
-
-# Flat names of Sample.values(), for CSV files and pandas.
-SAMPLE_FIELDS = (("ts_us", "pid_step") + tuple(f"m1_{f}" for f in MOTOR_FIELDS)
-                 + tuple(f"m2_{f}" for f in MOTOR_FIELDS) + ("current_ma", "dropped_before"))
+    dropped_before: int = 0  # 1 if a line with a new encoder window was lost before this one
 
 
 @dataclass(frozen=True)
@@ -124,7 +108,7 @@ class ParserStats:
     bad_lines: int = 0      # garbage, non-ASCII, broken numbers, wrong field count
     unknown_lines: int = 0  # well-formed text with an unknown line type
     non_finite: int = 0     # nan/inf current values
-    dropped: int = 0        # lines lost, estimated from the gaps
+    dropped: int = 0        # losses seen by the encoder count
     resets: int = 0
     wraps: int = 0
 
@@ -137,6 +121,7 @@ class TelemetryParser:
         self._discard_next = True
         self._last: Optional[Sample] = None
         self._wrap_offset = 0
+        self._after_stop = False   # the count may have moved while the motors were off
         self._wide_ts = False   # a raw timestamp >= 2^32 was seen: no 32-bit wrap
 
     def feed(self, chunk: bytes) -> List[Event]:
@@ -198,6 +183,8 @@ class TelemetryParser:
         subsystem, event = parts[1], parts[2]
         if event.startswith(BOOT_EVENT_PREFIX) and self._last is not None:
             self._reset("boot", events)
+        if (subsystem, event) == MOTORS_STOP:
+            self._after_stop = True
         events.append(LogEvent(subsystem, event))
 
     def _handle_sample(self, parts: List[str], events: List[Event]) -> None:
@@ -224,7 +211,7 @@ class TelemetryParser:
             self.stats.non_finite += 1
 
         ts = self._unwrap(ts_raw, events)
-        dropped = self._dropped_before(ts, bool(pid_step), m1, m2)
+        dropped = self._dropped_before(bool(pid_step), m1, m2)
 
         sample = Sample(ts, bool(pid_step), m1, m2, current, dropped)
         self._last = sample
@@ -254,37 +241,28 @@ class TelemetryParser:
         self._reset("timestamp went back", events)
         return ts_raw
 
-    def _dropped_before(self, ts: int, pid_step: bool, m1: MotorReading, m2: MotorReading) -> int:
-        """Estimates how many lines were lost between the previous line and this one.
+    def _dropped_before(self, pid_step: bool, m1: MotorReading, m2: MotorReading) -> int:
+        """1 if a line with a new encoder window was lost before this one, else 0.
 
-        Three signs, any one is enough:
-          - order: without losses pid_step alternates 1,0,1,0,...;
-          - count: without losses, for each motor,
-              pid_step=1: count[i] - count[i-1] == delta[i] (a new window),
-              pid_step=0: count[i] == count[i-1] (the same window repeated);
-          - time:  without losses the step is one line, LINE_PERIOD_US.
-        A new target resets that motor's window baseline (MotorController::set),
-        so a motor whose setRpm changed is left out of the count check; the
-        other checks still apply.
-        Lost lines are only counted, never interpolated.
+        Only the encoder count is checked, so any line rate and any order of
+        the flags are fine. Without losses, for each motor:
+            pid_step=1: count[i] - count[i-1] == delta[i] (a new window),
+            pid_step=0: count[i] == count[i-1] (the same window repeated).
+        The first line after a full stop is not checked: the firmware starts a
+        new window there.
+        Not seen: a lost pid_step=0 line (it carries only a current reading) and
+        any loss while the motors stand still.
         """
         last = self._last
-        if last is None:
+        after_stop, self._after_stop = self._after_stop, False
+        if last is None or after_stop:
             return 0
 
-        step = ts - last.ts_us
-
         def adds_up(m: MotorReading, prev: MotorReading) -> bool:
-            if m.set_rpm != prev.set_rpm:
-                return True
             moved = m.delta if pid_step else 0
             return m.count - prev.count == moved
 
-        if (pid_step != last.pid_step
-                and adds_up(m1, last.m1) and adds_up(m2, last.m2)
-                and step <= DROP_FACTOR * LINE_PERIOD_US):
-            return 0
-        return max(1, round(step / LINE_PERIOD_US) - 1)
+        return 0 if adds_up(m1, last.m1) and adds_up(m2, last.m2) else 1
 
     def _reset(self, reason: str, events: List[Event]) -> None:
         events.append(SessionReset(reason))
