@@ -15,13 +15,13 @@ from serial_protocol import (
 )
 
 # Whatever arrives first is thrown away as a cut line.
-PRIME = b"2,150,155,147,301.250\n"
+PRIME = b"2,150,155,147,301.250,12.060\n"
 
 
-def d(ts, count, delta, set_rpm=150, reg=150, act=150, cur="200.000", m2=None, pid=1):
+def d(ts, count, delta, set_rpm=150, reg=150, act=150, cur="200.000", m2=None, pid=1, bat="12.000"):
     """A D line. Motor 2 gets the same values as motor 1 unless m2 gives its five."""
     m1 = (count, delta, set_rpm, reg, act)
-    fields = (ts, pid, *m1, *(m2 or m1), cur)
+    fields = (ts, pid, *m1, *(m2 or m1), cur, bat)
     return ("D," + ",".join(map(str, fields)) + "\n").encode()
 
 
@@ -129,14 +129,15 @@ def test_unknown_line_type_is_counted_not_an_error():
 def test_broken_lines_are_bad_lines():
     lines = [
         b"D,1000,1,100,100\n",                                        # too few fields
-        b"D,10a0,1,100,100,150,150,150,90,90,150,150,150,200.000\n",  # broken integer
-        b"D,1_000,1,100,100,150,150,150,90,90,150,150,150,200.000\n", # int() would accept this
-        b"D,1000,1,100,100,150,150,150,90,9.0,150,150,150,200.000\n", # broken motor 2 integer
-        b"D,1000,1,100,100,150,150,150,90,90,150,150,150,20.0.1\n",   # broken float
-        b"D,1000,1,100,100,150,150,150,90,90,150,150,150,\n",         # empty value
-        b"D,-5,1,100,100,150,150,150,90,90,150,150,150,200.000\n",    # negative timestamp
-        b"D,1000,2,100,100,150,150,150,90,90,150,150,150,200.000\n",  # pid_step not 0/1
-        b"D,1000,-1,100,100,150,150,150,90,90,150,150,150,200.000\n", # pid_step not 0/1
+        b"D,10a0,1,100,100,150,150,150,90,90,150,150,150,200.000,12.000\n",  # broken integer
+        b"D,1_000,1,100,100,150,150,150,90,90,150,150,150,200.000,12.000\n", # int() would accept this
+        b"D,1000,1,100,100,150,150,150,90,9.0,150,150,150,200.000,12.000\n", # broken motor 2 integer
+        b"D,1000,1,100,100,150,150,150,90,90,150,150,150,20.0.1,12.000\n",   # broken float
+        b"D,1000,1,100,100,150,150,150,90,90,150,150,150,200.000,\n",  # empty value
+        b"D,1000,1,100,100,150,150,150,90,90,150,150,150,200.000,1x\n",  # broken voltage
+        b"D,-5,1,100,100,150,150,150,90,90,150,150,150,200.000,12.000\n",    # negative timestamp
+        b"D,1000,2,100,100,150,150,150,90,90,150,150,150,200.000,12.000\n",  # pid_step not 0/1
+        b"D,1000,-1,100,100,150,150,150,90,90,150,150,150,200.000,12.000\n", # pid_step not 0/1
         b"L,collect\n",                                                 # log line too short
     ]
     events, p = parse(PRIME + b"".join(lines))
@@ -146,21 +147,22 @@ def test_broken_lines_are_bad_lines():
 
 def test_lines_of_another_length_are_bad_lines():
     # Older formats would put values into the wrong fields if read by position:
-    # the one-motor line, and the two-motor line without pid_step.
+    # the one-motor line, the two-motor line without pid_step, the one without voltage.
     events, p = parse(PRIME
                       + b"D,1000,100,100,150,150,150,200.000\n"                           # 8 fields
                       + b"D,1000,100,100,150,150,150,90,90,150,150,150,200.000\n"         # 13 fields
-                      + b"D,1000,1,100,100,150,150,150,90,90,150,150,150,200.000,42\n")   # 15 fields
+                      + b"D,1000,1,100,100,150,150,150,90,90,150,150,150,200.000\n"         # 14 fields
+                      + b"D,1000,1,100,100,150,150,150,90,90,150,150,150,200.000,12.000,42\n")   # 16 fields
     assert events == []
-    assert p.stats.bad_lines == 3
+    assert p.stats.bad_lines == 4
 
 
 def test_motor_fields_are_not_mixed_up():
-    events, p = parse(PRIME + b"D,5234567,0,7305,73,150,152,149,7290,72,120,155,147,301.250\n")
+    events, p = parse(PRIME + b"D,5234567,0,7305,73,150,152,149,7290,72,120,155,147,301.250,12.060\n")
     assert samples(events) == [Sample(5234567, False,
                                       MotorReading(7305, 73, 150, 152, 149),
                                       MotorReading(7290, 72, 120, 155, 147),
-                                      301.25)]
+                                      301.25, 12.06)]
     assert p.stats.bad_lines == 0
 
 
@@ -351,3 +353,10 @@ def test_nan_and_inf_current_become_nan():
     assert got[3].current_ma == 12.5
     assert p.stats.non_finite == 3
     assert p.stats.bad_lines == 0
+
+
+def test_nan_voltage_does_not_touch_the_current():
+    events, p = parse(PRIME + d(1_000_000, 100, 100, bat="nan"))
+    s, = samples(events)
+    assert math.isnan(s.battery_v) and s.current_ma == 200.0
+    assert p.stats.non_finite == 1

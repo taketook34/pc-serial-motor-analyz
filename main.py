@@ -46,6 +46,7 @@ WARNING = "#fab219"
 CRITICAL = "#d03b3b"
 
 COLOR_CURRENT = "#9085e9"
+COLOR_BATTERY = "#c98500"
 COLOR_SET = "#3987e5"
 COLOR_REG = "#d95926"
 COLOR_ACTUAL = "#199e70"
@@ -54,8 +55,8 @@ COLOR_ACTUAL = "#199e70"
 class SessionData:
     """Columns of one session. A NaN row marks a loss or a full stop: the curve breaks there."""
 
-    T, CURRENT, M1_SET, M1_REG, M1_ACTUAL, M2_SET, M2_REG, M2_ACTUAL, PID = range(9)
-    COLS = 9
+    T, CURRENT, M1_SET, M1_REG, M1_ACTUAL, M2_SET, M2_REG, M2_ACTUAL, PID, BATTERY = range(10)
+    COLS = 10
     # set, reg, actual columns of motor 1 and motor 2.
     MOTORS = ((M1_SET, M1_REG, M1_ACTUAL), (M2_SET, M2_REG, M2_ACTUAL))
 
@@ -73,7 +74,7 @@ class SessionData:
         self._append((t, s.current_ma,
                       s.m1.set_rpm, s.m1.reg_rpm, s.m1.actual_rpm,
                       s.m2.set_rpm, s.m2.reg_rpm, s.m2.actual_rpm,
-                      float(s.pid_step)))
+                      float(s.pid_step), s.battery_v))
 
     def add_break(self) -> None:
         """Breaks the curves after the last sample."""
@@ -205,18 +206,23 @@ class MainWindow(QtWidgets.QMainWindow):
         self._graphics.installEventFilter(self)
 
         self._p_current = self._graphics.addPlot(row=0, col=0)
+        self._p_battery = self._graphics.addPlot(row=1, col=0)
         # One plot per motor: setRpm, regRpm and actualRpm of that motor.
-        self._p_motors = [self._graphics.addPlot(row=1 + i, col=0) for i in range(2)]
+        self._p_motors = [self._graphics.addPlot(row=2 + i, col=0) for i in range(2)]
         self._p_current.setLabel("left", "мА")
+        self._p_battery.setLabel("left", "В")
+        self._p_battery.setXLink(self._p_current)
         for plot in self._p_motors:
             plot.setXLink(self._p_current)
             plot.setLabel("left", "об/мин")
         self._p_motors[-1].setLabel("bottom", "время сессии, с")
         # The plots on session time, linked by x.
-        self._time_plots = (self._p_current, *self._p_motors)
+        self._time_plots = (self._p_current, self._p_battery, *self._p_motors)
 
         for plot in self._time_plots:
             plot.showGrid(x=True, y=True, alpha=0.2)
+            # The same width everywhere, or the time axes would not line up.
+            plot.getAxis("left").setWidth(70)
             plot.setClipToView(True)
             plot.setAutoVisible(y=True)
             plot.setMenuEnabled(False)
@@ -227,6 +233,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return pg.mkPen(color, width=2, style=style)
 
         self._c_current = self._p_current.plot(pen=pen(COLOR_CURRENT), connect="finite")
+        self._c_battery = self._p_battery.plot(pen=pen(COLOR_BATTERY), connect="finite")
         # Per motor: the set, reg and actual curves.
         self._c_motors = [(plot.plot(pen=pen(COLOR_SET, dashed=True), connect="finite"),
                            plot.plot(pen=pen(COLOR_REG), connect="finite"),
@@ -327,6 +334,7 @@ class MainWindow(QtWidgets.QMainWindow):
         d = self._data
         t = d.col(d.T)
         self._c_current.setData(t, d.col(d.CURRENT))
+        self._c_battery.setData(t, d.col(d.BATTERY))
         # The rpm only from pid_step=1 lines: in the others it is a repeat, and
         # drawing it would make a flat step out of every window. The break rows
         # are NaN in PID too (NaN != 0), so they stay and break the curves.
@@ -386,6 +394,8 @@ class MainWindow(QtWidgets.QMainWindow):
             f"Ток {_value(row[d.CURRENT], '{:.3f}')} мА"
             f'&nbsp;&nbsp;&nbsp;<span style="color:{MUTED}">{where}: t = {t_text}</span>',
             color=INK_2)
+        self._p_battery.setTitle(
+            f"Напряжение батареи {_value(row[d.BATTERY], '{:.3f}')} В", color=INK_2)
         for n, (plot, (c_set, c_reg, c_actual)) in enumerate(zip(self._p_motors, d.MOTORS), 1):
             plot.setTitle(
                 f"Мотор {n}:&nbsp;&nbsp;&nbsp;"

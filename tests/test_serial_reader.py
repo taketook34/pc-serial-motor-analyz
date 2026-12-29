@@ -105,20 +105,22 @@ def test_reader_counts_events_the_consumer_did_not_take():
     assert reader.overflowed > 0
 
 
-def sample(ts_us, current=200.5, pid_step=True):
+def sample(ts_us, current=200.5, pid_step=True, battery=12.06):
     return Sample(ts_us, pid_step, MotorReading(100, 100, 150, 160, 148),
-                  MotorReading(70, 70, 100, 110, 99), current)
+                  MotorReading(70, 70, 100, 110, 99), current, battery)
 
 
 def test_csv_recorder_columns(tmp_path):
     rec = CsvRecorder(str(tmp_path))
-    rec.write([sample(1_000_000), sample(1_006_000, float("nan"), pid_step=False)])
+    rec.write([sample(1_000_000), sample(1_006_000, float("nan"), pid_step=False),
+               sample(1_012_000, battery=float("nan"))])
     rec.close()
     path, = tmp_path.glob("plot_*.csv")
     assert path.read_text().splitlines() == [
-        "t_s,pid_step,current_ma,m1_set_rpm,m1_reg_rpm,m1_actual_rpm,m2_set_rpm,m2_reg_rpm,m2_actual_rpm",
-        "0.000000,1,200.5,150,160,148,100,110,99",
-        "0.006000,0,,150,160,148,100,110,99",
+        "t_s,pid_step,current_ma,m1_set_rpm,m1_reg_rpm,m1_actual_rpm,m2_set_rpm,m2_reg_rpm,m2_actual_rpm,battery_v",
+        "0.000000,1,200.5,150,160,148,100,110,99,12.06",
+        "0.006000,0,,150,160,148,100,110,99,12.06",
+        "0.012000,1,200.5,150,160,148,100,110,99,",
     ]
 
 

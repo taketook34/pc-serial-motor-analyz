@@ -60,11 +60,12 @@ way the data file is closed properly.
 
 ## What is on screen
 
-The interface is in Russian. Three plots, top to bottom:
+The interface is in Russian. Four plots, top to bottom:
 
 1. **Current** — total current of both motors (the board has one sensor), mA.
-2. **Motor 1** — target, regulated (PID output) and actual speed.
-3. **Motor 2** — the same for the second motor.
+2. **Battery voltage**, V.
+3. **Motor 1** — target, regulated (PID output) and actual speed.
+4. **Motor 2** — the same for the second motor.
 
 The plots share the time axis. Hover the mouse to see the values
 at that point in the plot titles. Panning or zooming a plot by hand turns
@@ -92,7 +93,7 @@ The status bar at the bottom shows statistics. The main things to watch:
   is writing to the port.
 - `пропущено` (dropped) — how many times a line with new motor values was lost
   (seen by the encoder count, shown as a gap in the plots). Lost lines with
-  only a current reading, or lost while the motors stand still, are not seen.
+  only sensor readings, or lost while the motors stand still, are not seen.
 - `ресетов` (resets) — how many times the board rebooted. Each reset starts a
   new session.
 
@@ -101,13 +102,13 @@ The status bar at the bottom shows statistics. The main things to watch:
 Every sample is written as it arrives to `logs/plot_<date>_<time>.csv`:
 
 `t_s, pid_step, current_ma, m1_set_rpm, m1_reg_rpm, m1_actual_rpm, m2_set_rpm,
-m2_reg_rpm, m2_actual_rpm`
+m2_reg_rpm, m2_actual_rpm, battery_v`
 
 - `t_s` — seconds from the start of the session, the same as on the plots. It
   goes on in the file started by «Сохранить данные».
 - A new file also starts after a board reset or a reconnect.
 - A file is created with its first sample, so there are no empty files.
-- `current_ma` is empty if the board sent `nan`.
+- `current_ma` or `battery_v` is empty if the board sent `nan` for it.
 
 The `pass_*.csv` averages read by the `motor-data-analyz` scripts are no longer
 created.
@@ -117,27 +118,28 @@ The `logs/` folder is not tracked by git.
 ## Data format from the board
 
 The firmware sends lines separated by `\n`, fields separated by commas. The
-program accepts only `D` lines with exactly 14 fields; everything else is
+program accepts only `D` lines with exactly 15 fields; everything else is
 counted and skipped.
 
 ```
-D,5234567,1,7305,73,150,152,149,7290,72,150,155,147,301.250
+D,5234567,1,7305,73,150,152,149,7290,72,150,155,147,301.250,12.060
 ```
 
 ```
 D, timestampUs, pid_step,
    m1_count, m1_delta, m1_setRpm, m1_regRpm, m1_actualRpm,
    m2_count, m2_delta, m2_setRpm, m2_regRpm, m2_actualRpm,
-   currentmA
+   currentmA, batteryV
 ```
 
 - The line rate depends on the speed (6 ms at 150 rpm with 60 readings per
   revolution); the encoder window and PID step run every 100 ms.
 - `pid_step` = 1: the speeds are new; 0: they repeat the previous line, only the
-  current is fresh. The speed curves are drawn only from `pid_step` = 1 lines,
-  the current from all of them. The order of the flags does not matter.
+  current and the voltage are fresh. The speed curves are drawn only from `pid_step` = 1 lines,
+  the current and the voltage from all of them. The order of the flags does not matter.
 - `currentmA` — total current of both motors, an instantaneous reading at the
   moment of the line.
+- `batteryV` — battery voltage in volts, read right after the current.
 
 `L,...` lines are service messages. `L,collect,start_core1` means the board has
 booted; the program uses it to detect a reset. `L,motors,stop` means a full

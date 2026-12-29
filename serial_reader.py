@@ -89,7 +89,8 @@ class DemoByteSource:
     dropped (single and in bursts), the current is sometimes nan, unknown
     lines and binary garbage show up, and now and then the "board" restarts.
 
-    As in the firmware, a line goes out every ~50 ms with a fresh current, and
+    As in the firmware, a line goes out every ~50 ms with a fresh current
+    and battery voltage, and
     on every second line (pid_step=1) the windows of both motors close; the
     lines in between repeat the motor fields. delta, actualRpm and the
     timestamps agree with each other like in real lines. The two motors cycle
@@ -104,6 +105,9 @@ class DemoByteSource:
     REBOOT_PERIOD_S = 90.0
     JITTER_US = 300             # how far a line may be off LINE_PERIOD_US
     SPEED_TAU_S = 0.4           # how smoothly the speed follows setRpm
+
+    BATTERY_V = 12.4            # with no load
+    BATTERY_OHMS = 0.8          # how much the voltage sags under the current
 
     # Defect rates, per line.
     DROP_P = 0.016              # a single lost line
@@ -128,7 +132,7 @@ class DemoByteSource:
         self._drop_burst = 0
         self._next_reboot_s = self.REBOOT_PERIOD_S
         # The connection lands in the middle of a line.
-        self._pending += b"2,100,104,98,262.407\n"
+        self._pending += b"2,100,104,98,262.407,12.190\n"
 
     def read(self) -> bytes:
         self._generate_until(self._clock() - self._start)
@@ -172,7 +176,8 @@ class DemoByteSource:
             if pid_step:
                 self._close_motor_window(motor)
             fields += motor["fields"]
-        self._emit(pid_step, fields, current)
+        battery = self.BATTERY_V - self.BATTERY_OHMS * current / 1000 + self._rng.gauss(0.0, 0.01)
+        self._emit(pid_step, fields, current, battery)
         self._emit_noise()
 
     def _reset_motors(self) -> None:
@@ -222,7 +227,7 @@ class DemoByteSource:
             else:
                 self._pending += bytes(self._rng.randrange(0x80, 0x100) for _ in range(12)) + b"\n"
 
-    def _emit(self, pid_step: bool, motor_fields: List[int], current: float) -> None:
+    def _emit(self, pid_step: bool, motor_fields: List[int], current: float, battery: float) -> None:
         # Lost lines, the way the firmware loses them when its TX buffer is full.
         if self._drop_burst > 0:
             self._drop_burst -= 1
@@ -235,7 +240,8 @@ class DemoByteSource:
             return
 
         cur = "nan" if self._rng.random() < self.NAN_P else f"{current:.3f}"
-        line = f"D,{self._ts_us},{int(pid_step)},{','.join(map(str, motor_fields))},{cur}\n"
+        line = (f"D,{self._ts_us},{int(pid_step)},{','.join(map(str, motor_fields))},"
+                f"{cur},{battery:.3f}\n")
         self._pending += line.encode("ascii")
 
     def _reboot(self) -> None:
@@ -264,7 +270,8 @@ class CsvRecorder:
 
     FIELDS = ("t_s", "pid_step", "current_ma",
               "m1_set_rpm", "m1_reg_rpm", "m1_actual_rpm",
-              "m2_set_rpm", "m2_reg_rpm", "m2_actual_rpm")
+              "m2_set_rpm", "m2_reg_rpm", "m2_actual_rpm",
+              "battery_v")
 
     def __init__(self, out_dir: str, flush_every: int = 200) -> None:
         self.out_dir = out_dir
@@ -310,7 +317,8 @@ class CsvRecorder:
             f"{(s.ts_us - self._t0_us) / 1e6:.6f}", int(s.pid_step),
             "" if math.isnan(s.current_ma) else s.current_ma,
             s.m1.set_rpm, s.m1.reg_rpm, s.m1.actual_rpm,
-            s.m2.set_rpm, s.m2.reg_rpm, s.m2.actual_rpm))
+            s.m2.set_rpm, s.m2.reg_rpm, s.m2.actual_rpm,
+            "" if math.isnan(s.battery_v) else s.battery_v))
         self.rows += 1
         if self.rows % self._flush_every == 0:
             self._file.flush()

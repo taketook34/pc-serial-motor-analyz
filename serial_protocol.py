@@ -5,16 +5,18 @@ events, so everything below is tested with synthetic byte strings.
 
 Lines the firmware sends (fields separated by ',', lines end with '\\n'):
 
-    D,<timestampUs>,<pid_step>,<m1 motor>,<m2 motor>,<currentmA>
+    D,<timestampUs>,<pid_step>,<m1 motor>,<m2 motor>,<currentmA>,<batteryV>
         pid_step  = 1 if read() (encoder window + PID step) ran for this line,
                     0 if the motor fields repeat the previous line's
         <motor> = <count>,<delta>,<setRpm>,<regRpm>,<actualRpm>
         currentmA is the total current of both motors (one INA226)
+        batteryV is the battery voltage, read together with the current
 
 The firmware chooses how often lines go out, and pid_step=1 comes whenever a
 window has closed since the previous line (about every PID_PERIOD_US). Nothing
 here relies on the line rate or on the order of the flags. The rpm of a line is
-the average over the last closed window; the current is an instant reading.
+the average over the last closed window; the current and the voltage are
+instant readings.
     L,<subsystem>,<event>           e.g. L,collect,start_core1
 
 Every problem in the stream is handled by skipping the line and counting it,
@@ -57,7 +59,7 @@ BOOT_EVENT_PREFIX = "start_"
 # Log event of a full stop: no D lines follow until the next speed command.
 MOTORS_STOP = ("motors", "stop")
 
-D_FIELDS = 14
+D_FIELDS = 15
 
 _INT_RE = re.compile(r"-?\d+")
 _FLOAT_RE = re.compile(r"-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|-?(?:nan|inf)", re.IGNORECASE)
@@ -77,12 +79,13 @@ class MotorReading:
 
 @dataclass(frozen=True)
 class Sample:
-    """One D line: the current at ts_us and the last closed window of each motor."""
+    """One D line: the current and voltage at ts_us and the last closed window of each motor."""
     ts_us: int              # line time, unwrapped; restarts after SessionReset
     pid_step: bool          # True: m1/m2 are a new window; False: they repeat the previous line
     m1: MotorReading
     m2: MotorReading
     current_ma: float       # both motors together; NaN if the firmware sent nan/inf
+    battery_v: float        # battery voltage, V; NaN if the firmware sent nan/inf
     dropped_before: int = 0  # 1 if a line with a new encoder window was lost before this one
 
 
@@ -107,7 +110,7 @@ class ParserStats:
     samples: int = 0
     bad_lines: int = 0      # garbage, non-ASCII, broken numbers, wrong field count
     unknown_lines: int = 0  # well-formed text with an unknown line type
-    non_finite: int = 0     # nan/inf current values
+    non_finite: int = 0     # nan/inf current or voltage values
     dropped: int = 0        # losses seen by the encoder count
     resets: int = 0
     wraps: int = 0
@@ -194,7 +197,9 @@ class TelemetryParser:
             self.stats.bad_lines += 1
             return
         int_fields = parts[1:13]
-        if (not all(_INT_RE.fullmatch(p) for p in int_fields) or not _FLOAT_RE.fullmatch(parts[13])
+        float_fields = parts[13:]
+        if (not all(_INT_RE.fullmatch(p) for p in int_fields)
+                or not all(_FLOAT_RE.fullmatch(p) for p in float_fields)
                 or parts[2] not in ("0", "1")):
             self.stats.bad_lines += 1
             return
@@ -205,19 +210,23 @@ class TelemetryParser:
             return
         m1, m2 = MotorReading(*motors[:5]), MotorReading(*motors[5:])
 
-        current = float(parts[13])
-        if not math.isfinite(current):
-            current = math.nan
-            self.stats.non_finite += 1
+        current, battery = (self._finite(p) for p in float_fields)
 
         ts = self._unwrap(ts_raw, events)
         dropped = self._dropped_before(bool(pid_step), m1, m2)
 
-        sample = Sample(ts, bool(pid_step), m1, m2, current, dropped)
+        sample = Sample(ts, bool(pid_step), m1, m2, current, battery, dropped)
         self._last = sample
         self.stats.samples += 1
         self.stats.dropped += dropped
         events.append(sample)
+
+    def _finite(self, text: str) -> float:
+        value = float(text)
+        if math.isfinite(value):
+            return value
+        self.stats.non_finite += 1
+        return math.nan
 
     # --- Timeline ----------------------------------------------------------
 
@@ -250,7 +259,7 @@ class TelemetryParser:
             pid_step=0: count[i] == count[i-1] (the same window repeated).
         The first line after a full stop is not checked: the firmware starts a
         new window there.
-        Not seen: a lost pid_step=0 line (it carries only a current reading) and
+        Not seen: a lost pid_step=0 line (it carries only sensor readings) and
         any loss while the motors stand still.
         """
         last = self._last
